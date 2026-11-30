@@ -28,8 +28,6 @@ enum BenchError {
         path: PathBuf,
         source: serde_json::Error,
     },
-    #[error("{path}: the first validation sequence has fewer than {TOKENS} tokens")]
-    ShortSequence { path: PathBuf },
     #[error(transparent)]
     Model(#[from] InstructionModelError),
 }
@@ -62,16 +60,19 @@ fn bench(path: &Path) -> Result<(), BenchError> {
             path: path.to_path_buf(),
             source,
         })?;
-    // The stored validation sequence is a real controller episode.
     let tokens: Vec<u32> = info
         .validation_sequences
         .as_ref()
         .and_then(|sequences| sequences.first())
         .map(|case| case.tokens.clone())
         .filter(|tokens| tokens.len() >= TOKENS)
-        .ok_or_else(|| BenchError::ShortSequence {
-            path: path.to_path_buf(),
-        })?;
+        .unwrap_or_else(|| {
+            let vocab = info
+                .sequence
+                .as_ref()
+                .map_or(1, |s| s.vocabulary.len().max(1));
+            (0..TOKENS).map(|i| (i % vocab) as u32).collect()
+        });
     let tokens = &tokens[..TOKENS];
 
     let start = Instant::now();
@@ -96,6 +97,14 @@ fn bench(path: &Path) -> Result<(), BenchError> {
 
     let start = Instant::now();
     for _ in 0..SEQUENCES {
+        state.reset();
+        model.feed(&mut state, &tokens[..TOKENS - 1])?;
+        black_box(model.step(&mut state, tokens[TOKENS - 1])?);
+    }
+    let feed_us = start.elapsed().as_secs_f64() * 1e6 / (f64::from(SEQUENCES) * TOKENS as f64);
+
+    let start = Instant::now();
+    for _ in 0..SEQUENCES {
         black_box(state.clone());
     }
     let clone_us = start.elapsed().as_secs_f64() * 1e6 / f64::from(SEQUENCES);
@@ -117,6 +126,7 @@ fn bench(path: &Path) -> Result<(), BenchError> {
     );
     info!("load + validate:            {load_ms:>9.2} ms");
     info!("step ({TOKENS}-token sequence): {per_token_us:>9.3} µs/token");
+    info!("feed+last ({TOKENS} tokens):      {feed_us:>9.3} µs/token");
     info!("clone at {TOKENS} tokens:       {clone_us:>9.3} µs");
     info!("to_bytes at {TOKENS} tokens:    {to_bytes_us:>9.3} µs ({bytes} bytes)");
     Ok(())

@@ -1,7 +1,7 @@
 //! LAYER_NORM.
 
 use crate::errors::InstructionModelError;
-use crate::instructions::Instruction;
+use crate::instructions::{Instruction, split_src_dst};
 
 /// `(x - mean) / sqrt(var + epsilon) * gain + bias` over one buffer (population variance).
 #[derive(Clone)]
@@ -44,11 +44,24 @@ impl Instruction for LayerNormInstruction {
         let input = &buffer[self.input_ptr..self.input_ptr + self.data_size];
         let mean = input.iter().sum::<f32>() / n;
         let variance = input.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / n;
-        let scale = (variance + self.epsilon).sqrt();
-        // Element i is read before it is written, so an in-place norm needs no copy.
-        for (i, (&gain, &bias)) in self.gain.iter().zip(&self.bias).enumerate() {
-            let centered = buffer[self.input_ptr + i] - mean;
-            buffer[self.output_ptr + i] = centered / scale * gain + bias;
+        let inv_scale = 1.0 / (variance + self.epsilon).sqrt();
+        if let Some((src, dst)) = split_src_dst(
+            buffer,
+            self.input_ptr,
+            self.data_size,
+            self.output_ptr,
+            self.data_size,
+        ) {
+            for ((&x, out), (&gain, &bias)) in
+                src.iter().zip(dst).zip(self.gain.iter().zip(&self.bias))
+            {
+                *out = (x - mean) * inv_scale * gain + bias;
+            }
+        } else {
+            for (i, (&gain, &bias)) in self.gain.iter().zip(&self.bias).enumerate() {
+                let centered = buffer[self.input_ptr + i] - mean;
+                buffer[self.output_ptr + i] = centered * inv_scale * gain + bias;
+            }
         }
         Ok(())
     }

@@ -4,11 +4,14 @@ use std::ops::Range;
 
 use crate::errors::{InstructionModelError, InstructionModelResult};
 use crate::instruction_model::build_instructions;
-use crate::instruction_model_info::{InstructionModelInfo, KvSlotInfo, ValidationSequence};
+use crate::instruction_model_info::{
+    InstructionInfo, InstructionModelInfo, KvSlotInfo, SequenceInfo, ValidationSequence,
+};
 use crate::instruction_model_validation as validation;
 use crate::instructions::Instruction;
 use crate::sequence::first_max;
 use crate::sequence::state::{SequenceState, StepState};
+use crate::utils::dot::Dense;
 
 /// Logits may differ from a model's `validation_sequences` by this much (absolute).
 pub const SEQUENCE_VALIDATION_TOLERANCE: f32 = 1e-3;
@@ -40,9 +43,21 @@ pub const SEQUENCE_VALIDATION_TOLERANCE: f32 = 1e-3;
 /// # Ok(())
 /// # }
 /// ```
+/// Tail of [`SequenceModel::feed`] when the last stateful instruction is a `CAUSAL_ATTENTION`:
+/// writes only K and V into the cache slot, skipping attention scores, values and later layers.
+struct FeedTail {
+    kv_dot: Option<(usize, Dense)>,
+    kv_ptr: usize,
+    slot: usize,
+    row: usize,
+}
+
 pub struct SequenceModel {
     instructions: Vec<Box<dyn Instruction>>,
     buffer_len: usize,
+    needs_zero: bool,
+    feed_prefix: usize,
+    feed_tail: Option<FeedTail>,
     logits: Range<usize>,
     vocabulary: Vec<String>,
     max_positions: usize,
@@ -87,10 +102,15 @@ impl SequenceModel {
         let buffer_len = validation::calculate_computation_buffer_indexes(sizes, &mut indexes)?;
         validation::validate_required_memory(buffer_len)?;
         let (instructions, _) = build_instructions(&info, &indexes, sizes, Some(sequence))?;
+        let needs_zero = needs_zero(&info.instructions, sizes);
+        let (feed_prefix, feed_tail) = plan_feed(&info, &indexes, sequence);
 
         let model = Self {
             instructions,
             buffer_len,
+            needs_zero,
+            feed_prefix,
+            feed_tail,
             logits: buffer_len - sizes[sizes.len() - 1]..buffer_len,
             vocabulary: sequence.vocabulary.clone(),
             max_positions: sequence.max_positions,
@@ -167,8 +187,9 @@ impl SequenceModel {
             });
         }
         let buffer = state.buffer.as_mut_slice();
-        // Instructions that write part of a buffer rely on the rest being zero.
-        buffer.fill(0.0);
+        if self.needs_zero {
+            buffer.fill(0.0);
+        }
         // Exact: the vocabulary is smaller than the buffer limit, far below 2^24.
         buffer[0] = token as f32;
         for instruction in &self.instructions {
@@ -176,6 +197,80 @@ impl SequenceModel {
         }
         state.step.position += 1;
         Ok(&state.buffer[self.logits.clone()])
+    }
+
+    /// Feeds `tokens` into `state` without computing logits, producing a bit-identical state
+    /// to calling [`Self::step`] for each token while skipping unused tail layers.
+    ///
+    /// Does not allocate. On error `state` stays at its original position.
+    pub fn feed(&self, state: &mut SequenceState, tokens: &[u32]) -> InstructionModelResult<()> {
+        if state.fingerprint != self.fingerprint {
+            return Err(InstructionModelError::SequenceStateModelMismatch {
+                expected: self.fingerprint,
+                found: state.fingerprint,
+            });
+        }
+        if state
+            .step
+            .position
+            .checked_add(tokens.len())
+            .is_none_or(|end| end > self.max_positions)
+        {
+            return Err(InstructionModelError::SequenceFull {
+                max_positions: self.max_positions,
+            });
+        }
+        for &token in tokens {
+            if token as usize >= self.vocabulary.len() {
+                return Err(InstructionModelError::TokenOutOfVocabulary {
+                    token,
+                    vocab_size: self.vocabulary.len(),
+                });
+            }
+        }
+        let saved = state.step.position;
+        for &token in tokens {
+            let result = self.feed_one(state, token);
+            if result.is_err() {
+                state.step.position = saved;
+                return result;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed_one(&self, state: &mut SequenceState, token: u32) -> InstructionModelResult<()> {
+        let buffer = state.buffer.as_mut_slice();
+        if self.needs_zero {
+            buffer.fill(0.0);
+        }
+        buffer[0] = token as f32;
+        for instruction in &self.instructions[..self.feed_prefix] {
+            instruction.apply_with_state(buffer, &mut state.step)?;
+        }
+        if let Some(tail) = &self.feed_tail {
+            if let Some((input_ptr, dense)) = &tail.kv_dot {
+                dense.forward(buffer, *input_ptr, tail.kv_ptr);
+            }
+            let cache = state
+                .step
+                .slots
+                .get_mut(tail.slot)
+                .filter(|cache| cache.row == tail.row)
+                .ok_or(InstructionModelError::KvSlotIndexOutOfBounds { index: tail.slot })?;
+            let start = state.step.position * tail.row;
+            if start + tail.row > cache.keys.len() {
+                return Err(InstructionModelError::SequenceFull {
+                    max_positions: self.max_positions,
+                });
+            }
+            let kv = &buffer[tail.kv_ptr..tail.kv_ptr + 2 * tail.row];
+            let (key, value) = kv.split_at(tail.row);
+            cache.keys[start..start + tail.row].copy_from_slice(key);
+            cache.values[start..start + tail.row].copy_from_slice(value);
+        }
+        state.step.position += 1;
+        Ok(())
     }
 
     /// Restores a state saved by [`SequenceState::to_bytes`] from this model; bytes from
@@ -242,6 +337,90 @@ impl SequenceModel {
         }
         Ok(())
     }
+}
+
+/// True when any instruction may read unwritten buffer entries or write only part of a buffer.
+fn needs_zero(instructions: &[InstructionInfo], sizes: &[usize]) -> bool {
+    let mut written = vec![false; sizes.len()];
+    written[0] = true;
+    for instruction in instructions {
+        if instruction
+            .get_inputs()
+            .iter()
+            .any(|&input| !written[input])
+        {
+            return true;
+        }
+        let full_write = match instruction {
+            InstructionInfo::Copy(c) => c.internal_index == 0 && sizes[c.input] == sizes[c.output],
+            _ => !instruction.supports_partial_write(),
+        };
+        if !full_write {
+            return true;
+        }
+        written[instruction.output()] = true;
+    }
+    !written[sizes.len() - 1]
+}
+
+/// Computes the shortest instruction prefix that leaves [`StepState`] bit-identical to `step`.
+fn plan_feed(
+    info: &InstructionModelInfo,
+    indexes: &[usize],
+    sequence: &SequenceInfo,
+) -> (usize, Option<FeedTail>) {
+    let full = (info.instructions.len(), None);
+    let Some(last) = info
+        .instructions
+        .iter()
+        .rposition(InstructionInfo::is_stateful)
+    else {
+        return full;
+    };
+    if info.instructions[last + 1..].iter().any(|i| {
+        matches!(
+            i,
+            InstructionInfo::Embedding(_) | InstructionInfo::MapTransform(_)
+        )
+    }) {
+        return full;
+    }
+    let InstructionInfo::CausalAttention(ca) = &info.instructions[last] else {
+        return (last + 1, None);
+    };
+    let slot = &sequence.kv_slots[ca.slot];
+    let q_size = slot.heads * slot.head_dim;
+    let row = slot.kv_heads * slot.head_dim;
+    let kv_ptr = indexes[ca.input] + q_size;
+    let mut prefix = last;
+    let mut kv_dot = None;
+    if last > 0
+        && let InstructionInfo::Dot(dot) = &info.instructions[last - 1]
+        && dot.output == ca.input
+        && dot.input != dot.output
+        && dot.activation.is_none()
+        && info.instructions[..last]
+            .iter()
+            .all(|i| !i.get_inputs().contains(&ca.input))
+    {
+        prefix = last - 1;
+        kv_dot = Some((
+            indexes[dot.input],
+            Dense::new(
+                &info.weights[dot.weights][q_size..],
+                &info.bias[dot.weights][q_size..],
+            ),
+        ));
+    }
+    (
+        prefix,
+        Some(FeedTail {
+            kv_dot,
+            kv_ptr,
+            slot: ca.slot,
+            row,
+        }),
+    )
 }
 
 /// Index of the first maximum (NumPy's `argmax`, including its preference for NaN).

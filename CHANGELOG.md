@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+- `SequenceModel::feed(&mut state, tokens)`: allocation-free batch prefix feeding that
+  produces a bit-identical `SequenceState` to stepping token by token while skipping unused
+  post-stateful layers and final-layer Q/attention work. Rolls back `state` on error.
+- Faster CPU inference: multi-row tiled AVX2/AVX-512 GEMV, vectorized AVX2 softmax/GELU
+  and register-tiled attention value accumulation, hoisted `LayerNorm` inverse scale,
+  bitmask `SEGMENT_FEATURES` lookups, and skipped zero-fills when buffers are fully written.
+- `sequence_benchmark` accepts models without `validation_sequences` and reports `feed+last`.
+
 ## 1.2.0
 
 - Sequence models (JSON `format_version` 2, all new fields optional): `SequenceModel`

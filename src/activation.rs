@@ -172,8 +172,9 @@ impl Activation {
                     *val = (*val - max_val).exp();
                     sum += *val;
                 }
+                let inv = 1.0 / sum;
                 for val in values.iter_mut() {
-                    *val /= sum;
+                    *val *= inv;
                 }
             }
             // One arm per variant so each loop monomorphizes (and vectorizes) separately.
@@ -184,7 +185,10 @@ impl Activation {
             Activation::Log10 => map(values, log10_activation),
             Activation::Tanh => map(values, tanh_activation),
             Activation::Inverse => map(values, inverse_activation),
-            Activation::Gelu => map(values, gelu_activation),
+            Activation::Gelu => {
+                let done = crate::utils::dot::gelu_simd(values);
+                map(&mut values[done..], gelu_activation);
+            }
             Activation::Softplus => map(values, softplus_activation),
             Activation::Exp => map(values, exp_activation),
             Activation::Sign => map(values, sign_activation),
@@ -263,9 +267,13 @@ mod tests {
             (3.05, 3.046_510_169_165_381),
             (5.0, 4.999_998_566_742_141),
         ];
-        for (x, expected) in exact {
-            let error = (f64::from(Gelu.apply_single(x)) - expected).abs();
-            assert!(error < 1e-6, "GELU({x}) off by {error}");
+        let mut batch: Vec<f32> = exact.iter().map(|&(x, _)| x).collect();
+        Gelu.apply_in_place(&mut batch);
+        for ((x, expected), got) in exact.into_iter().zip(batch) {
+            for (label, value) in [("single", Gelu.apply_single(x)), ("in_place", got)] {
+                let error = (f64::from(value) - expected).abs();
+                assert!(error < 1e-6, "GELU {label}({x}) off by {error}");
+            }
         }
     }
 

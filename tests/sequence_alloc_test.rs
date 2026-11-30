@@ -62,9 +62,10 @@ fn stepping_does_not_allocate() {
             checksum += model.step(&mut state, token).unwrap()[0];
         }
         state.truncate(10).unwrap();
-        for &token in &tokens[10..] {
-            checksum += model.step(&mut state, token).unwrap()[0];
-        }
+        model
+            .feed(&mut state, &tokens[10..tokens.len() - 1])
+            .unwrap();
+        checksum += model.step(&mut state, *tokens.last().unwrap()).unwrap()[0];
         let allocations = ALLOCATIONS.with(Cell::get) - before;
         assert_eq!(allocations, 0, "{name}: {} tokens", tokens.len());
         assert!(checksum.is_finite());

@@ -35,10 +35,11 @@ let y = model.predict(&[1.0, 2.0])?;        // output = last buffer
 ## Sequence models
 
 A causal transformer exported by instmodel as `format_version` 2 runs one token per
-`step`. Its key/value caches and feature scanners live in a `SequenceState` the caller
+`step`, or feeds prompt/reply prefixes with `feed` without computing unused tail layers.
+Its key/value caches and feature scanners live in a `SequenceState` the caller
 owns: keep one per sequence, `clone` it to branch, `truncate` it to rewind, or save it
-with `to_bytes`. Stepping does not allocate, and one `SequenceModel` serves any number of
-states from any number of threads.
+with `to_bytes`. Stepping and feeding do not allocate, and one `SequenceModel` serves any
+number of states from any number of threads.
 
 ```rust
 use instmodel_inference::{InstructionModelInfo, SequenceModel, argmax_allowed};

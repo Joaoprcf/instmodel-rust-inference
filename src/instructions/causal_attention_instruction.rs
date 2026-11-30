@@ -3,7 +3,7 @@
 use crate::errors::InstructionModelError;
 use crate::instructions::{Instruction, split_src_dst};
 use crate::sequence::StepState;
-use crate::utils::dot::{DotKernel, dot};
+use crate::utils::dot::{DotKernel, attend_values, attend_weights};
 
 /// Causal self-attention for one token over a key/value cache slot of the sequence state.
 ///
@@ -106,24 +106,8 @@ impl Instruction for CausalAttentionInstruction {
             .enumerate()
         {
             let offset = (h / group) * head_dim;
-            let mut max = f32::NEG_INFINITY;
-            for (score, key) in scores.iter_mut().zip(keys.chunks_exact(row)) {
-                *score = dot(self.kernel, query, &key[offset..offset + head_dim]) * self.scale;
-                max = max.max(*score);
-            }
-            // Subtracting the max keeps exp() from overflowing.
-            let mut sum = 0.0f32;
-            for score in scores.iter_mut() {
-                *score = (*score - max).exp();
-                sum += *score;
-            }
-            out.fill(0.0);
-            for (&score, value) in scores.iter().zip(values.chunks_exact(row)) {
-                let weight = score / sum;
-                for (o, &v) in out.iter_mut().zip(&value[offset..offset + head_dim]) {
-                    *o += weight * v;
-                }
-            }
+            let sum = attend_weights(self.kernel, query, keys, row, offset, self.scale, scores);
+            attend_values(self.kernel, scores, 1.0 / sum, values, row, offset, out);
         }
         Ok(())
     }

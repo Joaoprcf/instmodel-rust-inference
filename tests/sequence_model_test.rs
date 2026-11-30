@@ -459,6 +459,54 @@ fn one_model_steps_many_sequences_across_threads() {
 }
 
 #[test]
+fn feed_matches_step_bit_identically_and_rolls_back_on_error() {
+    for name in FIXTURES {
+        let model = load(name);
+        let tokens = first_tokens(name);
+        let whole = run(&model, &tokens);
+        for cut in [0, 1, tokens.len() / 2, tokens.len() - 1] {
+            let mut stepped = model.new_state();
+            feed(&model, &mut stepped, &tokens[..cut]);
+            let mut prefed = model.new_state();
+            model.feed(&mut prefed, &tokens[..cut]).unwrap();
+            assert_eq!(prefed.to_bytes(), stepped.to_bytes(), "{name} cut {cut}");
+            assert_eq!(
+                model.step(&mut prefed, tokens[cut]).unwrap(),
+                whole[cut].as_slice(),
+                "{name} next after cut {cut}"
+            );
+        }
+    }
+
+    let model = SequenceModel::new(info(short_table_model())).unwrap();
+    let mut state = model.new_state();
+    model.feed(&mut state, &[0]).unwrap();
+    let before = state.to_bytes();
+    assert!(matches!(
+        model.feed(&mut state, &[1, 2]),
+        Err(E::EmbeddingIdOutOfRange { rows: 2, .. })
+    ));
+    assert_eq!(state.to_bytes(), before);
+    assert!(matches!(
+        model.feed(&mut state, &[0, 9]),
+        Err(E::TokenOutOfVocabulary {
+            token: 9,
+            vocab_size: 3
+        })
+    ));
+    assert_eq!(state.to_bytes(), before);
+    assert!(matches!(
+        model.feed(&mut state, &[0, 1, 0, 1]),
+        Err(E::SequenceFull { max_positions: 4 })
+    ));
+    assert_eq!(state.to_bytes(), before);
+    assert!(matches!(
+        load("plain").feed(&mut state, &[0]),
+        Err(E::SequenceStateModelMismatch { .. })
+    ));
+}
+
+#[test]
 fn model_and_state_are_send_and_sync() {
     fn check<T: Send + Sync>() {}
     check::<SequenceModel>();

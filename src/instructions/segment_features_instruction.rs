@@ -16,6 +16,8 @@ pub struct SegmentFeaturesInstruction {
     input_ptr: usize,
     output_ptr: usize,
     data_size: usize,
+    member_mask: u64,
+    opener_mask: u64,
     members: Vec<u32>,
     openers: Vec<u32>,
     limit: u32,
@@ -32,18 +34,30 @@ impl SegmentFeaturesInstruction {
         rows: usize,
         scanner: usize,
     ) -> Self {
-        let sorted = |ids: &[u32]| {
-            let mut ids = ids.to_vec();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
+        let split = |ids: &[u32]| {
+            let mut mask = 0u64;
+            let mut high = Vec::new();
+            for &id in ids {
+                if id < 64 {
+                    mask |= 1u64 << id;
+                } else {
+                    high.push(id);
+                }
+            }
+            high.sort_unstable();
+            high.dedup();
+            (mask, high)
         };
+        let (member_mask, members) = split(members);
+        let (opener_mask, openers) = split(openers);
         Self {
             input_ptr,
             output_ptr,
             data_size: 2,
-            members: sorted(members),
-            openers: sorted(openers),
+            member_mask,
+            opener_mask,
+            members,
+            openers,
             limit: u32::try_from(rows.saturating_sub(1)).unwrap_or(u32::MAX),
             scanner,
         }
@@ -54,9 +68,17 @@ impl SegmentFeaturesInstruction {
         let token = token.round_ties_even();
         // NaN and negative values are not token ids, so they belong to no set.
         let id = (token >= 0.0).then_some(token as u32);
-        let contains = |ids: &[u32]| id.is_some_and(|id| ids.binary_search(&id).is_ok());
-        let member = contains(&self.members);
-        let run = member || (contains(&self.openers) && !previous.prev_member);
+        let contains = |mask: u64, high: &[u32]| {
+            id.is_some_and(|id| {
+                if id < 64 {
+                    (mask >> id) & 1 != 0
+                } else {
+                    high.binary_search(&id).is_ok()
+                }
+            })
+        };
+        let member = contains(self.member_mask, &self.members);
+        let run = member || (contains(self.opener_mask, &self.openers) && !previous.prev_member);
         let start = run && !previous.prev_run;
         ScannerState {
             prev_member: member,
