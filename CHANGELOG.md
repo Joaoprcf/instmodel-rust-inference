@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1
+
+- Updated `env_logger` to use `jiff` for log timestamps, removing the unmaintained `humantime` dependency.
+
 ## 1.3.0
 
 - `SequenceModel::feed(&mut state, tokens)`: allocation-free batch prefix feeding that
