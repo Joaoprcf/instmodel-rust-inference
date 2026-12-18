@@ -34,22 +34,40 @@ impl EmbeddingInstruction {
     }
 }
 
+pub(crate) fn apply_row(
+    buffer: &mut [f32],
+    id_ptr: usize,
+    output_ptr: usize,
+    dim: usize,
+    rows: usize,
+    table: &[f32],
+) -> Result<(), InstructionModelError> {
+    let value = buffer[id_ptr];
+    // Ties round to even, as NumPy's `rint` does; NaN fails the range test.
+    let id = value.round_ties_even();
+    let row = if id >= 0.0 && (id as f64) < (rows as f64) {
+        let start = (id as usize).checked_mul(dim);
+        start.and_then(|s| table.get(s..s.checked_add(dim)?))
+    } else {
+        None
+    };
+    let row = row.ok_or(InstructionModelError::EmbeddingIdOutOfRange { value, rows })?;
+    buffer[output_ptr..output_ptr + dim].copy_from_slice(row);
+    Ok(())
+}
+
 impl Instruction for EmbeddingInstruction {
     super::instruction_common!();
 
     fn apply(&self, buffer: &mut [f32]) -> Result<(), InstructionModelError> {
-        let value = buffer[self.id_ptr];
-        let rows = self.table.rows();
-        // Ties round to even, as NumPy's `rint` does; NaN fails the range test.
-        let id = value.round_ties_even();
-        let row = if id >= 0.0 && id < rows as f32 {
-            self.table.row(id as usize)
-        } else {
-            None
-        };
-        let row = row.ok_or(InstructionModelError::EmbeddingIdOutOfRange { value, rows })?;
-        buffer[self.output_ptr..self.output_ptr + self.data_size].copy_from_slice(row);
-        Ok(())
+        apply_row(
+            buffer,
+            self.id_ptr,
+            self.output_ptr,
+            self.data_size,
+            self.table.rows(),
+            self.table.weights(),
+        )
     }
 
     fn set_dense_params(

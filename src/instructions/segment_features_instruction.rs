@@ -115,14 +115,23 @@ impl Instruction for SegmentFeaturesInstruction {
                 index: self.scanner,
             },
         )?;
-        // history[t] is the scanner after t tokens; this token writes history[position + 1].
-        if position + 1 >= history.len() {
+        if !state.rolling && position >= history.len().saturating_sub(1) {
             return Err(InstructionModelError::SequenceFull {
                 max_positions: history.len().saturating_sub(1),
             });
         }
-        let next = self.advance(history[position], buffer[self.input_ptr]);
-        history[position + 1] = next;
+        let current = if state.rolling {
+            position % history.len()
+        } else {
+            position
+        };
+        let next = self.advance(history[current], buffer[self.input_ptr]);
+        let dest = if current + 1 == history.len() {
+            0
+        } else {
+            current + 1
+        };
+        history[dest] = next;
         buffer[self.output_ptr] = next.ordinal.min(self.limit) as f32;
         buffer[self.output_ptr + 1] = next.index.min(self.limit) as f32;
         Ok(())

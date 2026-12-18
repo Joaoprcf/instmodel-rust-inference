@@ -3,6 +3,8 @@
 
 mod common;
 
+use common::gpu::acquire_adapter;
+
 use instmodel_inference::InstructionModel;
 use instmodel_inference::activation::Activation;
 use instmodel_inference::evolution::{EsConfig, EsOptimizer};
@@ -71,6 +73,7 @@ fn compare(expected: &[f32], actual: &[f32], name: &str) {
 
 #[test]
 fn evaluator_matches_cpu_apply_theta() {
+    let _adapter = acquire_adapter();
     let Some(context) = try_context() else {
         return;
     };
@@ -97,6 +100,7 @@ fn evaluator_matches_cpu_apply_theta() {
 
 #[test]
 fn write_population_matches_optimizer_shape() {
+    let _adapter = acquire_adapter();
     let Some(context) = try_context() else {
         return;
     };
@@ -145,6 +149,7 @@ fn write_population_matches_optimizer_shape() {
 
 #[test]
 fn buffers_are_reused_across_evaluate_calls() {
+    let _adapter = acquire_adapter();
     let Some(context) = try_context() else {
         return;
     };
@@ -173,6 +178,7 @@ fn buffers_are_reused_across_evaluate_calls() {
 
 #[test]
 fn dimension_errors() {
+    let _adapter = acquire_adapter();
     let Some(context) = try_context() else {
         return;
     };
@@ -206,6 +212,7 @@ fn dimension_errors() {
 
 #[test]
 fn software_adapters_are_rejected_by_default() {
+    let _adapter = acquire_adapter();
     let options = GpuContextOptions {
         allow_software_adapter: false,
         force_fallback_adapter: true,

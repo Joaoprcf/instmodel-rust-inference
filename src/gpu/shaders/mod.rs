@@ -8,7 +8,8 @@ fn function_sources() -> String {
     format!(
         "{activations}\n\n{dot}\n\n{activation_inst}\n\n{elem_wise_add}\n\n\
          {elem_wise_mul}\n\n{copy}\n\n{copy_masked}\n\n{clip_elementwise}\n\n\
-         {elem_wise_buffers}\n\n{buffer_heads}\n\n{reduce_sum}\n\n{instmodel}",
+         {elem_wise_buffers}\n\n{buffer_heads}\n\n{reduce_sum}\n\n{layer_norm}\n\n\
+         {embedding}\n\n{instmodel}",
         activations = include_str!("activations.wgsl"),
         dot = include_str!("instructions/dot.wgsl"),
         activation_inst = include_str!("instructions/activation.wgsl"),
@@ -20,6 +21,8 @@ fn function_sources() -> String {
         elem_wise_buffers = include_str!("instructions/elem_wise_buffers.wgsl"),
         buffer_heads = include_str!("instructions/buffer_heads.wgsl"),
         reduce_sum = include_str!("instructions/reduce_sum.wgsl"),
+        layer_norm = include_str!("instructions/layer_norm.wgsl"),
+        embedding = include_str!("instructions/embedding.wgsl"),
         instmodel = include_str!("instmodel.wgsl"),
     )
 }

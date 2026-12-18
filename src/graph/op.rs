@@ -26,6 +26,16 @@ pub(crate) enum Op {
         out_size: usize,
         activation: Option<Activation>,
     },
+    Embedding {
+        weight: WeightId,
+        rows: usize,
+        column: usize,
+    },
+    LayerNorm {
+        gain: Constant,
+        bias: Constant,
+        epsilon: f32,
+    },
     /// Concatenation along the feature axis: one `COPY` per input at a running
     /// offset into the combined buffer.
     Concat,

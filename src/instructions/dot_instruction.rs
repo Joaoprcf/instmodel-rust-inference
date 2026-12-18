@@ -22,8 +22,15 @@ impl DotInstruction {
         bias: &[f32],
         activation: Option<Activation>,
     ) -> Result<Self, InstructionModelError> {
+        let dense = Dense::try_new(weights, bias)?;
+        if dense.rows() != data_size {
+            return Err(InstructionModelError::WeightsRowSizeMismatch {
+                weights_rows: dense.rows(),
+                output_size: data_size,
+            });
+        }
         Ok(Self {
-            dense: Dense::new(weights, bias),
+            dense,
             input_ptr,
             output_ptr,
             data_size,
@@ -126,5 +133,33 @@ mod tests {
         let mut buffer = vec![1.0, 1.0, 0.0, 0.0];
         cloned.apply(&mut buffer).unwrap();
         assert_eq!(&buffer[2..], &[3.5, 6.5]);
+    }
+
+    #[test]
+    fn new_rejects_short_mismatched_and_jagged_weights() {
+        assert!(matches!(
+            DotInstruction::new(0, 2, 2, &[vec![1.0, 2.0]], &[0.0, 0.0], None),
+            Err(InstructionModelError::BiasWeightsSizeMismatch {
+                index: 0,
+                bias_size: 2,
+                weights_size: 1
+            })
+        ));
+        assert!(matches!(
+            DotInstruction::new(0, 2, 2, &[vec![1.0, 2.0]], &[0.0], None),
+            Err(InstructionModelError::WeightsRowSizeMismatch {
+                weights_rows: 1,
+                output_size: 2
+            })
+        ));
+        assert!(matches!(
+            DotInstruction::new(0, 2, 2, &[vec![1.0, 2.0], vec![3.0]], &[0.0, 0.0], None),
+            Err(InstructionModelError::JaggedWeightsMatrix {
+                slot: 0,
+                row: 1,
+                expected: 2,
+                got: 1
+            })
+        ));
     }
 }

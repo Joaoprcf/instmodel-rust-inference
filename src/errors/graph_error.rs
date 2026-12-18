@@ -23,14 +23,20 @@ pub enum GraphError {
     #[error("the same input buffer was declared more than once")]
     DuplicateInput,
 
-    /// A named input's feature-name count does not match its size.
-    #[error("input of size {expected} declares {got} feature names")]
+    #[error("input of size {expected} declares features of width {got}")]
     FeatureNamesLengthMismatch { expected: usize, got: usize },
 
-    /// Feature names must be plain scalar names; brackets denote expansion in
-    /// the model format and would corrupt the declared feature size.
-    #[error("feature name {name:?} must not contain '[' or ']'")]
+    #[error("invalid scalar or vector feature name {name:?}")]
     InvalidFeatureName { name: String },
+
+    #[error("a named model needs at least one output")]
+    NoOutputs,
+
+    #[error("output name {name:?} is empty or duplicated")]
+    InvalidOutputName { name: String },
+
+    #[error("embedding column {column} is outside input width {width}")]
+    EmbeddingColumn { column: usize, width: usize },
 
     /// Traversal reached a producerless buffer that was not declared in `model()`.
     #[error("traversal reached an input buffer that was not declared in model()")]

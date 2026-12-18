@@ -5,5 +5,3 @@ mod apply;
 pub mod layout;
 
 pub use layout::{JaggedParams, ParamCopy, ParamKind, ParamLayout};
-
-pub(crate) use apply::ThetaBinding;

@@ -211,12 +211,7 @@ mod tests {
                 vec![vec![7.0, 8.0]],
             ],
             bias: vec![vec![0.1, 0.2], vec![0.3]],
-            parameters: None,
-            maps: None,
-            validation_data: None,
-            format_version: None,
-            sequence: None,
-            validation_sequences: None,
+            ..InstructionModelInfo::default()
         }
     }
 

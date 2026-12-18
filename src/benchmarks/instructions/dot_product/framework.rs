@@ -44,12 +44,7 @@ impl FrameworkDotProduct {
             instructions,
             weights: vec![weights_layer1.to_vec(), weights_layer2.to_vec()],
             bias: vec![bias_layer1.to_vec(), bias_layer2.to_vec()],
-            parameters: None,
-            maps: None,
-            validation_data: None,
-            format_version: None,
-            sequence: None,
-            validation_sequences: None,
+            ..InstructionModelInfo::default()
         };
 
         let model = InstructionModel::new(model_info).map_err(|e| {

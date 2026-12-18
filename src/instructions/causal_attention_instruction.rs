@@ -5,12 +5,7 @@ use crate::instructions::{Instruction, split_src_dst};
 use crate::sequence::StepState;
 use crate::utils::dot::{DotKernel, attend_values, attend_weights};
 
-/// Causal self-attention for one token over a key/value cache slot of the sequence state.
-///
-/// The input buffer is `[q | k | v]` with `heads`, `kv_heads` and `kv_heads` heads of
-/// `head_dim` values. The token's k and v are stored at the current position, then query
-/// head `h` attends over every cached position of key/value head `h / (heads / kv_heads)`:
-/// `softmax(q_h · k_t / sqrt(head_dim))`, weighting the cached v.
+/// Causal attention over the slot's active window, including the current key/value pair.
 #[derive(Clone)]
 pub struct CausalAttentionInstruction {
     input_ptr: usize,
@@ -67,19 +62,13 @@ impl Instruction for CausalAttentionInstruction {
             position,
             slots,
             scores,
+            rolling,
             ..
         } = state;
         let cache = slots
             .get_mut(self.slot)
             .filter(|cache| cache.row == row)
             .ok_or(InstructionModelError::KvSlotIndexOutOfBounds { index: self.slot })?;
-        let start = *position * row;
-        let length = *position + 1;
-        if start + row > cache.keys.len() || length > scores.len() {
-            return Err(InstructionModelError::SequenceFull {
-                max_positions: scores.len(),
-            });
-        }
         let input_size = self.data_size + 2 * row;
         let (input, output) = split_src_dst(
             buffer,
@@ -92,13 +81,10 @@ impl Instruction for CausalAttentionInstruction {
             instruction_type: "CAUSAL_ATTENTION".to_string(),
         })?;
         let (queries, new_kv) = input.split_at(self.data_size);
-        let (key, value) = new_kv.split_at(row);
-        cache.keys[start..start + row].copy_from_slice(key);
-        cache.values[start..start + row].copy_from_slice(value);
-
-        let keys = &cache.keys[..length * row];
-        let values = &cache.values[..length * row];
-        let scores = &mut scores[..length];
+        let active = cache.write(*position, *rolling, new_kv)?;
+        let scores = &mut scores[..active.len() / row];
+        let keys = &cache.keys[active.clone()];
+        let values = &cache.values[active];
         let group = self.heads / self.kv_heads;
         for (h, (query, out)) in queries
             .chunks_exact(head_dim)

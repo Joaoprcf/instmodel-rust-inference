@@ -1,57 +1,7 @@
-//! Error types for instruction model operations.
-
 use thiserror::Error;
 
-/// Specific error for feature size mismatch between declared and computed values.
-#[derive(Error, Debug)]
-#[error("Feature size mismatch: expected {expected} but got {actual} from features")]
-pub struct FeatureSizeMismatchError {
-    pub expected: usize,
-    pub actual: usize,
-}
-
-/// Specific error for validation data input/output length mismatch.
-#[derive(Error, Debug)]
-#[error("The number of inputs must match the number of outputs in the validation data")]
-pub struct ValidationInputOutputMismatchError;
-
-/// Specific error for invalid feature size that doesn't match buffer boundaries.
-#[derive(Error, Debug)]
-#[error(
-    "Invalid feature size: expected cumulative capacity {expected} but got {actual}: {capacities:?}"
-)]
-pub struct InvalidFeatureSizeError {
-    pub expected: usize,
-    pub actual: usize,
-    pub capacities: Vec<usize>,
-}
-
-/// Specific error for computation buffer size exceeding maximum allowed.
-#[derive(Error, Debug)]
-#[error("The computation buffer array size exceeds the maximum allowed elements: {actual} > {max}")]
-pub struct ComputationBufferSizeExceedsLimitError {
-    pub actual: usize,
-    pub max: usize,
-}
-
-/// Specific error for buffer index out of bounds.
-#[derive(Error, Debug)]
-#[error("The {label} {index} must be within the layer sizes")]
-pub struct BufferIndexOutOfBoundsError {
-    pub label: String,
-    pub index: usize,
-}
-
-/// Specific error for unused computation (dead code in model definition).
-#[derive(Error, Debug)]
-#[error(
-    "Instruction {instruction_index} wrote to buffer {buffer_index} but it was overwritten by instruction {overwritten_by} before being read"
-)]
-pub struct UnusedComputationError {
-    pub instruction_index: usize,
-    pub buffer_index: usize,
-    pub overwritten_by: usize,
-}
+mod detail;
+pub use detail::*;
 
 /// Errors from model construction, validation or execution (`#[non_exhaustive]`).
 #[derive(Error, Debug)]
@@ -110,17 +60,13 @@ pub enum InstructionModelError {
     #[error("Computation buffer cannot be null")]
     NullComputationBuffer,
 
-    #[error(
-        "Computation buffer is not large enough to compute the result: {buffer_size} < {required_size}"
-    )]
+    #[error("Computation needs {required_size} values, received {buffer_size}")]
     ComputationBufferTooSmall {
         buffer_size: usize,
         required_size: usize,
     },
 
-    #[error(
-        "The feature size {feature_size} must be less than or equal to the computation buffer size {buffer_size}"
-    )]
+    #[error("{feature_size} features exceed buffer size {buffer_size}")]
     FeatureSizeExceedsBufferSize {
         feature_size: usize,
         buffer_size: usize,
@@ -132,9 +78,7 @@ pub enum InstructionModelError {
     #[error("The weights {index} must be within the number of weights")]
     WeightsIndexOutOfBounds { index: usize },
 
-    #[error(
-        "The number of rows of the weights must match the output layer size: {weights_rows} != {output_size}"
-    )]
+    #[error("Expected {output_size} weight rows, received {weights_rows}")]
     WeightsRowSizeMismatch {
         weights_rows: usize,
         output_size: usize,
@@ -177,17 +121,13 @@ pub enum InstructionModelError {
     #[error("The internal indexes must not be empty")]
     EmptyInternalIndexes,
 
-    #[error(
-        "The number of internal indexes must be less than or equal to the output size: {indexes_size} > {output_size}"
-    )]
+    #[error("{indexes_size} indices exceed output size {output_size}")]
     TooManyInternalIndexes {
         indexes_size: usize,
         output_size: usize,
     },
 
-    #[error(
-        "All internal indexes must be within the input size {input_size}, {invalid_index} is not"
-    )]
+    #[error("Index {invalid_index} exceeds input bounds for {input_size} inputs")]
     InternalIndexOutOfInputBounds {
         input_size: usize,
         invalid_index: usize,
@@ -211,9 +151,7 @@ pub enum InstructionModelError {
     #[error("The number of input buffers for elementwise operations must be at least 2")]
     InsufficientInputBuffers,
 
-    #[error(
-        "Input buffer at index {index} has size {actual_size}, but the expected size is {expected_size}"
-    )]
+    #[error("Input {index} has size {actual_size}, expected {expected_size}")]
     InputBufferSizeMismatch {
         index: usize,
         actual_size: usize,
@@ -222,6 +160,9 @@ pub enum InstructionModelError {
 
     #[error("Data buffer size ({data_size}) must be divisible by heads buffer size ({heads_size})")]
     InvalidBufferHeadsSize { data_size: usize, heads_size: usize },
+
+    #[error("MAP_TRANSFORM needs a positive output width")]
+    InvalidMapSize,
 
     #[error("The map index {index} must be within the number of maps")]
     MapIndexOutOfBounds { index: usize },
@@ -238,9 +179,7 @@ pub enum InstructionModelError {
         output_size: usize,
     },
 
-    #[error(
-        "The size of the default values must match the data size: {default_size} != {data_size}"
-    )]
+    #[error("MAP_TRANSFORM expected {data_size} defaults, received {default_size}")]
     DefaultValuesSizeMismatch {
         default_size: usize,
         data_size: usize,
@@ -251,6 +190,9 @@ pub enum InstructionModelError {
         map_value_size: usize,
         data_size: usize,
     },
+
+    #[error("Map {map_index} contains non-integer key {key:?}")]
+    InvalidMapKey { map_index: usize, key: String },
 
     #[error("The weights at index {index} are not used")]
     UnusedWeights { index: usize },
@@ -282,14 +224,10 @@ pub enum InstructionModelError {
     #[error("The number of inputs must match the number of outputs in the validation data")]
     ValidationInputOutputMismatch,
 
-    #[error(
-        "The number of inputs provided must match the feature size of the model: {provided} != {expected}"
-    )]
+    #[error("Expected {expected} inputs, received {provided}")]
     ValidationInputSizeMismatch { provided: usize, expected: usize },
 
-    #[error(
-        "The size of the outputs must match the output size at index {index}: {provided} != {expected}"
-    )]
+    #[error("Row {index} has {provided} outputs, expected {expected}")]
     ValidationOutputSizeMismatch {
         index: usize,
         provided: usize,
@@ -340,9 +278,7 @@ pub enum InstructionModelError {
     #[error("Unsupported model format_version {version}")]
     UnsupportedFormatVersion { version: u32 },
 
-    #[error(
-        "Instruction {instruction_index} ({instruction_type}) keeps per-sequence state; load the model with SequenceModel"
-    )]
+    #[error("Instruction {instruction_index} ({instruction_type}) requires SequenceModel")]
     StatefulInstruction {
         instruction_index: usize,
         instruction_type: String,
@@ -380,9 +316,7 @@ pub enum InstructionModelError {
         slot_kv_heads: usize,
     },
 
-    #[error(
-        "Output buffer at index {index} has size {actual_size}, but the expected size is {expected_size}"
-    )]
+    #[error("Output {index} has size {actual_size}, expected {expected_size}")]
     OutputBufferSizeMismatch {
         index: usize,
         actual_size: usize,
@@ -401,6 +335,36 @@ pub enum InstructionModelError {
     #[error("Token {token} is outside the vocabulary of {vocab_size} tokens")]
     TokenOutOfVocabulary { token: u32, vocab_size: usize },
 
+    #[error("Expected {expected} sequence input, received {provided}")]
+    SequenceInputMode {
+        expected: &'static str,
+        provided: &'static str,
+    },
+
+    #[error("Expected feature width {expected}, received {provided} values")]
+    SequenceInputSize { expected: usize, provided: usize },
+
+    #[error("Non-finite sequence input at offset {index}")]
+    NonFiniteSequenceInput { index: usize },
+
+    #[error("Expected {rows} output rows of width {width}, received {provided} values")]
+    SequenceOutputSize {
+        rows: usize,
+        width: usize,
+        provided: usize,
+    },
+
+    #[error("Invalid head {name:?} at {offset} of length {length} for width {width}")]
+    InvalidOutputSlice {
+        name: String,
+        offset: usize,
+        length: usize,
+        width: usize,
+    },
+
+    #[error("Cannot rewind from {position} to {requested} after cache eviction")]
+    SequenceHistoryEvicted { requested: usize, position: usize },
+
     #[error("The sequence already holds max_positions = {max_positions} tokens")]
     SequenceFull { max_positions: usize },
 
@@ -417,7 +381,7 @@ pub enum InstructionModelError {
     ValidationSequenceShape { sequence: usize, reason: String },
 
     #[error(
-        "Validation sequence {sequence} differs at token {position}: max logit error {max_error}, argmax {computed_argmax} (expected {expected_argmax})"
+        "Validation sequence {sequence} differs at step {position} by {max_error} with argmax {computed_argmax} (expected {expected_argmax})"
     )]
     SequenceValidationMismatch {
         sequence: usize,
@@ -426,57 +390,4 @@ pub enum InstructionModelError {
         expected_argmax: usize,
         computed_argmax: usize,
     },
-}
-
-impl From<FeatureSizeMismatchError> for InstructionModelError {
-    fn from(e: FeatureSizeMismatchError) -> Self {
-        InstructionModelError::FeatureSizeMismatch {
-            expected: e.expected,
-            actual: e.actual,
-        }
-    }
-}
-
-impl From<ValidationInputOutputMismatchError> for InstructionModelError {
-    fn from(_: ValidationInputOutputMismatchError) -> Self {
-        InstructionModelError::ValidationInputOutputMismatch
-    }
-}
-
-impl From<InvalidFeatureSizeError> for InstructionModelError {
-    fn from(e: InvalidFeatureSizeError) -> Self {
-        InstructionModelError::InvalidFeatureSize {
-            expected: e.expected,
-            actual: e.actual,
-            capacities: e.capacities,
-        }
-    }
-}
-
-impl From<ComputationBufferSizeExceedsLimitError> for InstructionModelError {
-    fn from(e: ComputationBufferSizeExceedsLimitError) -> Self {
-        InstructionModelError::ComputationBufferSizeExceedsLimit {
-            actual: e.actual,
-            max: e.max,
-        }
-    }
-}
-
-impl From<BufferIndexOutOfBoundsError> for InstructionModelError {
-    fn from(e: BufferIndexOutOfBoundsError) -> Self {
-        InstructionModelError::BufferIndexOutOfBounds {
-            label: e.label,
-            index: e.index,
-        }
-    }
-}
-
-impl From<UnusedComputationError> for InstructionModelError {
-    fn from(e: UnusedComputationError) -> Self {
-        InstructionModelError::UnusedComputation {
-            instruction_index: e.instruction_index,
-            buffer_index: e.buffer_index,
-            overwritten_by: e.overwritten_by,
-        }
-    }
 }

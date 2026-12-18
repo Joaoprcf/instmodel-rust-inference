@@ -1,8 +1,16 @@
-use instmodel_inference::gpu::{GpuModel, get_instmodel_wgsl};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use instmodel_inference::gpu::{GpuModel, get_instmodel_wgsl, get_specialized_wgsl_lanes};
 use pollster::FutureExt;
 use wgpu::util::DeviceExt;
 
 const TEST_SHADER_TEMPLATE: &str = include_str!("../shaders/test_shader.wgsl");
+
+// Concurrent device lifetimes can stall the Vulkan driver on a shared adapter.
+pub fn acquire_adapter() -> MutexGuard<'static, ()> {
+    static ADAPTER: Mutex<()> = Mutex::new(());
+    ADAPTER.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -19,15 +27,6 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 
 /// Runs one prediction through the embeddable WGSL interpreter; `None` when no adapter is available.
 pub fn gpu_predict(gpu_model: &GpuModel, input: &[f32]) -> Option<Vec<f32>> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions::default())
-        .block_on()?;
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor::default(), None)
-        .block_on()
-        .ok()?;
-
     let size = gpu_model.compute_buffer_size();
     let source = TEST_SHADER_TEMPLATE
         .replace(
@@ -38,6 +37,47 @@ pub fn gpu_predict(gpu_model: &GpuModel, input: &[f32]) -> Option<Vec<f32>> {
             "// COMPUTE_BUFFER_DECLARATION - replaced at runtime with actual size",
             &format!("var compute_buffer: array<f32, {size}>;"),
         );
+    run_shader(gpu_model, input, source)
+}
+
+/// Runs one prediction through the topology-specialized lane WGSL; `None` when no adapter is available.
+#[allow(dead_code)]
+pub fn gpu_predict_specialized(gpu_model: &GpuModel, input: &[f32]) -> Option<Vec<f32>> {
+    let lib = get_specialized_wgsl_lanes(gpu_model.as_f32_slice(), 1).expect("specialize failed");
+    let feature_size = gpu_model.feature_size();
+    let output_start = gpu_model.output_start();
+    let output_size = gpu_model.output_size();
+    let source = format!(
+        "@group(0) @binding(0) var<storage, read> model_data: array<f32>;\n\
+         @group(0) @binding(1) var<storage, read> input_data: array<f32>;\n\
+         @group(0) @binding(2) var<storage, read_write> output_data: array<f32>;\n\
+         {lib}\n\
+         @compute @workgroup_size(1)\n\
+         fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{\n\
+             let lane = lid.x;\n\
+             for (var i: u32 = 0u; i < {feature_size}u; i = i + 1u) {{\n\
+                 compute_buffers[cb_index(i, lane)] = input_data[i];\n\
+             }}\n\
+             predict(0u, lane);\n\
+             for (var i: u32 = 0u; i < {output_size}u; i = i + 1u) {{\n\
+                 output_data[i] = compute_buffers[cb_index({output_start}u + i, lane)];\n\
+             }}\n\
+         }}\n"
+    );
+    run_shader(gpu_model, input, source)
+}
+
+fn run_shader(gpu_model: &GpuModel, input: &[f32], source: String) -> Option<Vec<f32>> {
+    let _adapter = acquire_adapter();
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions::default())
+        .block_on()?;
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor::default(), None)
+        .block_on()
+        .ok()?;
+
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(source.into()),

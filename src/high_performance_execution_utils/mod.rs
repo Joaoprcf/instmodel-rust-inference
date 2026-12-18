@@ -34,6 +34,8 @@ pub struct ParallelExecutionGraph {
 pub struct ParallelExecutionGraphBuilder<'a> {
     instructions: &'a [InstructionInfo],
     buffer_last_nodes: Vec<Vec<usize>>,
+    buffer_readers: Vec<Vec<usize>>,
+    output_read: Vec<bool>,
     nodes: Vec<ExecutionNode>,
     root_indices: Vec<usize>,
     current_index: usize,
@@ -45,6 +47,8 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
         Self {
             instructions,
             buffer_last_nodes: vec![Vec::new(); num_buffers],
+            buffer_readers: vec![Vec::new(); num_buffers],
+            output_read: Vec::with_capacity(instructions.len()),
             nodes: Vec::with_capacity(instructions.len()),
             root_indices: Vec::new(),
             current_index: 0,
@@ -84,14 +88,28 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
 
         let inst_index = self.current_index;
         let instruction_info = &self.instructions[inst_index];
+        let inputs = instruction_info.get_inputs();
         let output_index = instruction_info.output();
-        let parents: HashSet<usize> = instruction_info
-            .get_inputs()
-            .into_iter()
-            .flat_map(|input| self.buffer_last_nodes[input].iter().copied())
-            .collect();
+        let mut parents = HashSet::new();
+        for &input in &inputs {
+            for &writer in &self.buffer_last_nodes[input] {
+                parents.insert(writer);
+                self.output_read[writer] = true;
+            }
+        }
+        // WAR edges keep prior readers ahead of an overwrite of `output_index`.
+        parents.extend(self.buffer_readers[output_index].iter().copied());
+        if instruction_info.supports_partial_write() {
+            // WAW edges order partial writes after any prior full writer on `output_index`.
+            for &writer in &self.buffer_last_nodes[output_index] {
+                if !self.instructions[writer].supports_partial_write() {
+                    parents.insert(writer);
+                }
+            }
+        }
 
         let new_node_idx = self.nodes.len();
+        self.output_read.push(false);
         self.nodes.push(ExecutionNode {
             instruction_index: inst_index,
             // Roots count as having one dependency so execution can treat all nodes alike.
@@ -110,7 +128,7 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
         } else {
             if let Some(&prev) = self.buffer_last_nodes[output_index]
                 .iter()
-                .find(|&&prev| self.nodes[prev].children.is_empty())
+                .find(|&&prev| !self.output_read[prev])
             {
                 return Err(UnusedComputationError {
                     instruction_index: prev,
@@ -121,6 +139,13 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
             self.buffer_last_nodes[output_index] = vec![new_node_idx];
         }
 
+        self.buffer_readers[output_index].clear();
+        for &input in &inputs {
+            if input != output_index && self.buffer_readers[input].last() != Some(&new_node_idx) {
+                self.buffer_readers[input].push(new_node_idx);
+            }
+        }
+
         self.current_index += 1;
         Ok(true)
     }
@@ -129,8 +154,14 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
     pub fn build(mut self) -> Result<ParallelExecutionGraph, UnusedComputationError> {
         while self.step()? {}
 
-        let is_parallelizable =
-            self.root_indices.len() > 1 || self.nodes.iter().any(|n| n.children.len() > 1);
+        let mut depth = vec![1usize; self.nodes.len()];
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let next = depth[idx] + 1;
+            for &child in &node.children {
+                depth[child] = depth[child].max(next);
+            }
+        }
+        let is_parallelizable = depth.into_iter().max().unwrap_or(0) < self.nodes.len();
 
         Ok(ParallelExecutionGraph {
             nodes: self.nodes,
@@ -168,176 +199,4 @@ impl ParallelExecutionGraph {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::instruction_model_info::{
-        ActivationInstructionInfo, CopyInstructionInfo, DotInstructionInfo,
-        ElemWiseBuffersAddInstructionInfo,
-    };
-
-    fn dot(input: usize, output: usize) -> InstructionInfo {
-        InstructionInfo::Dot(DotInstructionInfo {
-            input,
-            output,
-            weights: 0,
-            activation: None,
-        })
-    }
-
-    fn copy(input: usize, output: usize) -> InstructionInfo {
-        InstructionInfo::Copy(CopyInstructionInfo {
-            input,
-            output,
-            internal_index: 0,
-        })
-    }
-
-    fn relu(buffer: usize) -> InstructionInfo {
-        InstructionInfo::Activation(ActivationInstructionInfo {
-            input: buffer,
-            activation: crate::activation::Activation::Relu,
-        })
-    }
-
-    fn add(input: Vec<usize>, output: usize) -> InstructionInfo {
-        InstructionInfo::ElemWiseBuffersAdd(ElemWiseBuffersAddInstructionInfo { input, output })
-    }
-
-    fn sorted(mut v: Vec<usize>) -> Vec<usize> {
-        v.sort();
-        v
-    }
-
-    struct Case {
-        instructions: Vec<InstructionInfo>,
-        buffers: usize,
-        roots: Vec<usize>,
-        dependency_counts: Vec<usize>,
-        children: Vec<Vec<usize>>,
-        last_writers: Vec<Vec<usize>>,
-        parallel: bool,
-    }
-
-    #[test]
-    fn builds_dependency_graphs() {
-        let cases = [
-            Case {
-                instructions: vec![],
-                buffers: 1,
-                roots: vec![],
-                dependency_counts: vec![],
-                children: vec![],
-                last_writers: vec![vec![]],
-                parallel: false,
-            },
-            Case {
-                instructions: vec![dot(0, 1), dot(1, 2)],
-                buffers: 3,
-                roots: vec![0],
-                dependency_counts: vec![1, 1],
-                children: vec![vec![1], vec![]],
-                last_writers: vec![vec![], vec![0], vec![1]],
-                parallel: false,
-            },
-            Case {
-                instructions: vec![relu(0), dot(0, 1)],
-                buffers: 2,
-                roots: vec![0],
-                dependency_counts: vec![1, 1],
-                children: vec![vec![1], vec![]],
-                last_writers: vec![vec![0], vec![1]],
-                parallel: false,
-            },
-            Case {
-                instructions: vec![dot(0, 1), copy(1, 0), copy(1, 2)],
-                buffers: 3,
-                roots: vec![0],
-                dependency_counts: vec![1, 1, 1],
-                children: vec![vec![1, 2], vec![], vec![]],
-                last_writers: vec![vec![1], vec![0], vec![2]],
-                parallel: true,
-            },
-            Case {
-                instructions: vec![dot(0, 1), dot(0, 2), add(vec![1, 2], 3)],
-                buffers: 4,
-                roots: vec![0, 1],
-                dependency_counts: vec![1, 1, 2],
-                children: vec![vec![2], vec![2], vec![]],
-                last_writers: vec![vec![], vec![0], vec![1], vec![2]],
-                parallel: true,
-            },
-            // Partial writers (COPY) into buffer 3 both feed the final DOT.
-            Case {
-                instructions: vec![
-                    dot(0, 1),
-                    dot(0, 2),
-                    add(vec![0, 1, 2], 0),
-                    copy(0, 3),
-                    copy(1, 3),
-                    dot(3, 4),
-                ],
-                buffers: 5,
-                roots: vec![0, 1],
-                dependency_counts: vec![1, 1, 2, 1, 1, 2],
-                children: vec![vec![2, 4], vec![2], vec![3], vec![5], vec![5], vec![]],
-                last_writers: vec![vec![2], vec![0], vec![1], vec![3, 4], vec![5]],
-                parallel: true,
-            },
-            Case {
-                instructions: vec![copy(0, 1), copy(0, 1)],
-                buffers: 2,
-                roots: vec![0, 1],
-                dependency_counts: vec![1, 1],
-                children: vec![vec![], vec![]],
-                last_writers: vec![vec![], vec![0, 1]],
-                parallel: true,
-            },
-        ];
-        for (i, case) in cases.into_iter().enumerate() {
-            let graph = ParallelExecutionGraph::build(&case.instructions, case.buffers).unwrap();
-            assert_eq!(graph.len(), case.instructions.len(), "case {i}");
-            assert_eq!(sorted(graph.root_indices.clone()), case.roots, "case {i}");
-            let deps: Vec<usize> = graph.nodes.iter().map(|n| n.dependency_count).collect();
-            assert_eq!(deps, case.dependency_counts, "case {i}");
-            let children: Vec<Vec<usize>> = graph
-                .nodes
-                .iter()
-                .map(|n| sorted(n.children.clone()))
-                .collect();
-            assert_eq!(children, case.children, "case {i}");
-            assert_eq!(graph.buffer_last_nodes, case.last_writers, "case {i}");
-            assert_eq!(graph.is_parallelizable(), case.parallel, "case {i}");
-        }
-    }
-
-    #[test]
-    fn overwrite_before_read_is_unused_computation() {
-        let err = ParallelExecutionGraph::build(&[dot(0, 1), dot(0, 1)], 2).unwrap_err();
-        assert_eq!(
-            (err.instruction_index, err.buffer_index, err.overwritten_by),
-            (0, 1, 1)
-        );
-    }
-
-    #[test]
-    fn builder_exposes_intermediate_state() {
-        let instructions = [dot(0, 1), dot(0, 2), add(vec![0, 1, 2], 0), copy(0, 3)];
-        let mut builder = ParallelExecutionGraphBuilder::new(&instructions, 4);
-        assert_eq!(builder.current_index(), 0);
-        let expected: [&[Vec<usize>]; 4] = [
-            &[vec![], vec![0], vec![], vec![]],
-            &[vec![], vec![0], vec![1], vec![]],
-            &[vec![2], vec![0], vec![1], vec![]],
-            &[vec![2], vec![0], vec![1], vec![3]],
-        ];
-        for (step, writers) in expected.iter().enumerate() {
-            assert!(builder.step().unwrap());
-            assert_eq!(builder.buffer_last_nodes(), *writers, "step {step}");
-            assert_eq!(builder.nodes().len(), step + 1);
-        }
-        assert_eq!(builder.root_indices(), &[0, 1]);
-        assert!(builder.is_complete());
-        assert!(!builder.step().unwrap());
-        assert!(builder.build().unwrap().is_parallelizable);
-    }
-}
+mod tests;

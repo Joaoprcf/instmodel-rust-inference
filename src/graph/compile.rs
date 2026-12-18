@@ -14,17 +14,21 @@ pub fn weights_map(graph: &ModelGraph) -> Result<ParamLayout, GraphError> {
 
 /// Compiles `graph` with `theta` (length = layout `total`) into a runnable [`InstructionModelInfo`].
 pub fn compile(graph: &ModelGraph, theta: &[f32]) -> Result<InstructionModelInfo, GraphError> {
-    assemble(plan(graph)?, theta)
+    assemble(graph, plan(graph)?, theta)
 }
 
 /// [`compile`] with a zero θ, for workflows that overwrite θ in place afterwards.
 pub fn compile_zeroed(graph: &ModelGraph) -> Result<InstructionModelInfo, GraphError> {
     let plan = plan(graph)?;
     let theta = vec![0.0f32; plan.layout.total];
-    assemble(plan, &theta)
+    assemble(graph, plan, &theta)
 }
 
-fn assemble(plan: Plan, theta: &[f32]) -> Result<InstructionModelInfo, GraphError> {
+fn assemble(
+    graph: &ModelGraph,
+    plan: Plan,
+    theta: &[f32],
+) -> Result<InstructionModelInfo, GraphError> {
     if theta.len() != plan.layout.total {
         return Err(GraphError::ThetaLenMismatch {
             expected: plan.layout.total,
@@ -49,9 +53,7 @@ fn assemble(plan: Plan, theta: &[f32]) -> Result<InstructionModelInfo, GraphErro
         } else {
             Some(plan.maps)
         },
-        validation_data: None,
-        format_version: None,
-        sequence: None,
-        validation_sequences: None,
+        output_slices: graph.output_slices.clone(),
+        ..InstructionModelInfo::default()
     })
 }

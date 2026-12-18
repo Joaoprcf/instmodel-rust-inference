@@ -1,6 +1,3 @@
-//! Token-by-token inference for causal sequence models (JSON `format_version` 2) with a
-//! caller-owned key/value cache: [`SequenceModel`], [`SequenceState`], [`argmax_allowed`].
-
 mod model;
 mod state;
 

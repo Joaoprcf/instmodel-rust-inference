@@ -197,12 +197,7 @@ mod tests {
             })],
             weights: vec![vec![vec![1.0, 2.0], vec![3.0, 4.0]]],
             bias: vec![vec![0.5, -0.5]],
-            parameters: None,
-            maps: None,
-            validation_data: None,
-            format_version: None,
-            sequence: None,
-            validation_sequences: None,
+            ..InstructionModelInfo::default()
         }
     }
 
