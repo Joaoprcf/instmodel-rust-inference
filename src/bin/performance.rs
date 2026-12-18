@@ -1,8 +1,3 @@
-//! Performance benchmark binary comparing framework vs manual neural network inference.
-//!
-//! This binary measures the performance of the instruction-based neural network framework
-//! against manual implementations to understand the overhead and efficiency characteristics.
-
 use instmodel_inference::benchmarks::instructions::dot_product::manual::DotProductTestData;
 use instmodel_inference::instruction_model_info::*;
 use instmodel_inference::{Activation, InstructionModel};
@@ -122,15 +117,12 @@ impl PerformanceResults {
 }
 
 fn create_test_data() -> DotProductTestData {
-    // Create weights for layer 1: 10000 outputs x 2 inputs
     let weights_layer1: Vec<Vec<f32>> = (0..10000)
         .map(|i| vec![0.1 + (i as f32) * 0.0001, 0.2 + (i as f32) * 0.0001])
         .collect();
 
-    // Create bias for layer 1: 10000 values
     let bias_layer1: Vec<f32> = (0..10000).map(|i| 0.01 + (i as f32) * 0.00001).collect();
 
-    // Create weights for layer 2: 10 outputs x 10000 inputs
     let weights_layer2: Vec<Vec<f32>> = (0..10)
         .map(|i| {
             (0..10000)
@@ -139,10 +131,8 @@ fn create_test_data() -> DotProductTestData {
         })
         .collect();
 
-    // Create bias for layer 2: 10 values
     let bias_layer2: Vec<f32> = (0..10).map(|i| 0.1 + (i as f32) * 0.01).collect();
 
-    // Test inputs
     let inputs = vec![0.5, -0.3];
 
     (
@@ -184,12 +174,7 @@ fn create_framework_model(
         instructions,
         weights: vec![weights_layer1.to_vec(), weights_layer2.to_vec()],
         bias: vec![bias_layer1.to_vec(), bias_layer2.to_vec()],
-        parameters: None,
-        maps: None,
-        validation_data: None,
-        format_version: None,
-        sequence: None,
-        validation_sequences: None,
+        ..InstructionModelInfo::default()
     };
 
     InstructionModel::new(model_info).expect("Model creation should succeed")
@@ -238,7 +223,6 @@ fn verify_outputs_match(manual_output: &[f32], framework_output: &[f32]) -> bool
 }
 
 fn main() {
-    // Initialize logger
     env_logger::init();
 
     info!("{}", "=".repeat(80));
@@ -249,7 +233,6 @@ fn main() {
     let num_executions = 1000; // More executions for better statistical accuracy
     let (weights_layer1, bias_layer1, weights_layer2, bias_layer2, inputs) = create_test_data();
 
-    // Create models
     let manual_model = ManualNeuralNetwork::new(
         weights_layer1.clone(),
         bias_layer1.clone(),
@@ -259,7 +242,6 @@ fn main() {
     let framework_model =
         create_framework_model(&weights_layer1, &bias_layer1, &weights_layer2, &bias_layer2);
 
-    // Verify outputs match
     info!("Verifying output consistency between manual and framework implementations...");
     let manual_result = manual_model.predict(&inputs);
     let framework_result = framework_model
@@ -324,7 +306,6 @@ fn main() {
         },
     );
 
-    // Print detailed results
     println!("\n{}", "=".repeat(80));
     println!("Detailed Results");
     println!("{}", "=".repeat(80));

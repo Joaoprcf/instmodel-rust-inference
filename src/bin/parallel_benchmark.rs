@@ -51,12 +51,7 @@ fn create_benchmark_model() -> InstructionModel {
         ],
         weights: vec![weights_layer0, weights_layer1],
         bias: vec![bias_layer0, bias_layer1],
-        parameters: None,
-        maps: None,
-        validation_data: None,
-        format_version: None,
-        sequence: None,
-        validation_sequences: None,
+        ..InstructionModelInfo::default()
     };
 
     InstructionModel::new(model_info).expect("Model creation should succeed")

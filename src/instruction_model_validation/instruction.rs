@@ -1,0 +1,296 @@
+use super::validate_buffer_index;
+use crate::errors::{InstructionModelError, InstructionModelResult};
+use crate::instruction_model_info::{InstructionInfo, SequenceInfo};
+use std::collections::HashMap;
+/// `offset + len <= size` without overflow.
+fn fits(offset: usize, len: usize, size: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
+/// Checks every buffer, weight, parameter, map and sequence-state reference of one
+/// instruction, so that execution stays inside the buffers it names (the CPU and GPU
+/// executors rely on this). Stateful instructions need `sequence`.
+pub(crate) fn validate_instruction(
+    instruction: &InstructionInfo,
+    sizes: &[usize],
+    weights: &[Vec<Vec<f32>>],
+    bias: &[Vec<f32>],
+    parameters: &[Vec<f32>],
+    maps: &[HashMap<String, Vec<f32>>],
+    sequence: Option<&SequenceInfo>,
+) -> InstructionModelResult<()> {
+    for input in instruction.get_inputs() {
+        validate_buffer_index("input", input, sizes.len())?;
+    }
+    validate_buffer_index("output", instruction.output(), sizes.len())?;
+
+    let check_parameters = |index: usize, layer: usize| {
+        let params = parameters
+            .get(index)
+            .ok_or(InstructionModelError::ParametersIndexOutOfBounds { index })?;
+        if params.len() != sizes[layer] {
+            return Err(InstructionModelError::ParametersSizeMismatch {
+                index: layer,
+                params_size: params.len(),
+                layer_size: sizes[layer],
+            });
+        }
+        Ok(())
+    };
+
+    match instruction {
+        InstructionInfo::Dot(info) => {
+            if info.input == info.output {
+                return Err(InstructionModelError::SameInputOutputIndexes {
+                    instruction_type: "DOT".to_string(),
+                });
+            }
+            validate_dense(info.weights, info.input, info.output, sizes, weights, bias)
+        }
+        InstructionInfo::Attention(info) => {
+            let (query_size, output_size) = (sizes[info.input], sizes[info.output]);
+            if query_size != output_size {
+                return Err(InstructionModelError::InputBufferSizeMismatch {
+                    index: info.input,
+                    actual_size: query_size,
+                    expected_size: output_size,
+                });
+            }
+            validate_dense(info.weights, info.key, info.output, sizes, weights, bias)
+        }
+        InstructionInfo::Copy(info) => {
+            let (data_size, output_size) = (sizes[info.input], sizes[info.output]);
+            if !fits(info.internal_index, data_size, output_size) {
+                return Err(InstructionModelError::InternalIndexOutOfBounds {
+                    internal_index: info.internal_index,
+                    data_size,
+                    output_size,
+                });
+            }
+            Ok(())
+        }
+        InstructionInfo::CopyMasked(info) => {
+            let (input_size, output_size) = (sizes[info.input], sizes[info.output]);
+            if info.indexes.len() > output_size {
+                return Err(InstructionModelError::TooManyInternalIndexes {
+                    indexes_size: info.indexes.len(),
+                    output_size,
+                });
+            }
+            if let Some(&invalid_index) = info.indexes.iter().find(|&&i| i >= input_size) {
+                return Err(InstructionModelError::InternalIndexOutOfInputBounds {
+                    input_size,
+                    invalid_index,
+                });
+            }
+            Ok(())
+        }
+        InstructionInfo::ElemWiseAdd(info) => check_parameters(info.parameters, info.input),
+        InstructionInfo::ElemWiseMul(info) => check_parameters(info.parameters, info.input),
+        InstructionInfo::ClipElementwise(info) => [info.parameters_min, info.parameters_max]
+            .into_iter()
+            .flatten()
+            .try_for_each(|index| check_parameters(index, info.input)),
+        InstructionInfo::MapTransform(info) => {
+            if info.map >= maps.len() {
+                return Err(InstructionModelError::MapIndexOutOfBounds { index: info.map });
+            }
+            if info.internal_input_index >= sizes[info.input] {
+                return Err(InstructionModelError::InternalInputIndexOutOfBounds {
+                    index: info.internal_input_index,
+                });
+            }
+            if !fits(info.internal_output_index, info.size, sizes[info.output]) {
+                return Err(InstructionModelError::InternalOutputIndexOutOfBounds {
+                    internal_output_index: info.internal_output_index,
+                    data_size: info.size,
+                    output_size: sizes[info.output],
+                });
+            }
+            Ok(())
+        }
+        InstructionInfo::ElemWiseBuffersAdd(info) => {
+            validate_same_sizes(&info.input, info.output, sizes)
+        }
+        InstructionInfo::ElemWiseBuffersMul(info) => {
+            validate_same_sizes(&info.input, info.output, sizes)
+        }
+        InstructionInfo::MultiplyBufferHeads(info) => {
+            validate_heads(&info.input, info.output, sizes)
+        }
+        InstructionInfo::AddBufferHeads(info) => validate_heads(&info.input, info.output, sizes),
+        InstructionInfo::Activation(_) | InstructionInfo::ReduceSum(_) => Ok(()),
+        InstructionInfo::Embedding(info) => {
+            let matrix = weights.get(info.weights).ok_or(
+                InstructionModelError::WeightsIndexOutOfBounds {
+                    index: info.weights,
+                },
+            )?;
+            if info.internal_input_index >= sizes[info.input] {
+                return Err(InstructionModelError::InternalInputIndexOutOfBounds {
+                    index: info.internal_input_index,
+                });
+            }
+            let width = sizes[info.output];
+            if let Some(row) = matrix.iter().find(|row| row.len() != width) {
+                return Err(InstructionModelError::OutputBufferSizeMismatch {
+                    index: info.output,
+                    actual_size: width,
+                    expected_size: row.len(),
+                });
+            }
+            Ok(())
+        }
+        InstructionInfo::LayerNorm(info) => {
+            let size = sizes[info.input];
+            if sizes[info.output] != size {
+                return Err(InstructionModelError::OutputBufferSizeMismatch {
+                    index: info.output,
+                    actual_size: sizes[info.output],
+                    expected_size: size,
+                });
+            }
+            if !(info.epsilon.is_finite() && info.epsilon >= 0.0) {
+                return Err(InstructionModelError::InvalidEpsilon {
+                    epsilon: info.epsilon,
+                });
+            }
+            check_parameters(info.gain, info.input)?;
+            check_parameters(info.bias, info.input)
+        }
+        InstructionInfo::SegmentFeatures(info) => {
+            let sequence = sequence.ok_or_else(|| missing_state(instruction))?;
+            if info.scanner >= sequence.scanners {
+                return Err(InstructionModelError::ScannerIndexOutOfBounds {
+                    index: info.scanner,
+                });
+            }
+            if info.rows == 0 {
+                return Err(InstructionModelError::InvalidSegmentRows);
+            }
+            if sizes[info.output] != 2 {
+                return Err(InstructionModelError::OutputBufferSizeMismatch {
+                    index: info.output,
+                    actual_size: sizes[info.output],
+                    expected_size: 2,
+                });
+            }
+            Ok(())
+        }
+        InstructionInfo::CausalAttention(info) => {
+            let sequence = sequence.ok_or_else(|| missing_state(instruction))?;
+            let slot = sequence
+                .kv_slots
+                .get(info.slot)
+                .ok_or(InstructionModelError::KvSlotIndexOutOfBounds { index: info.slot })?;
+            if (info.heads, info.kv_heads) != (slot.heads, slot.kv_heads) {
+                return Err(InstructionModelError::AttentionHeadsMismatch {
+                    slot: info.slot,
+                    heads: info.heads,
+                    kv_heads: info.kv_heads,
+                    slot_heads: slot.heads,
+                    slot_kv_heads: slot.kv_heads,
+                });
+            }
+            // validate_sequence_info bounds these products by the cache size limit.
+            let input_size = (slot.heads + 2 * slot.kv_heads) * slot.head_dim;
+            let output_size = slot.heads * slot.head_dim;
+            if sizes[info.input] != input_size {
+                return Err(InstructionModelError::InputBufferSizeMismatch {
+                    index: info.input,
+                    actual_size: sizes[info.input],
+                    expected_size: input_size,
+                });
+            }
+            if sizes[info.output] != output_size {
+                return Err(InstructionModelError::OutputBufferSizeMismatch {
+                    index: info.output,
+                    actual_size: sizes[info.output],
+                    expected_size: output_size,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn missing_state(instruction: &InstructionInfo) -> InstructionModelError {
+    InstructionModelError::MissingSequenceState {
+        instruction_type: instruction.type_name().to_string(),
+    }
+}
+
+fn validate_dense(
+    slot: usize,
+    input: usize,
+    output: usize,
+    sizes: &[usize],
+    weights: &[Vec<Vec<f32>>],
+    bias: &[Vec<f32>],
+) -> InstructionModelResult<()> {
+    let (Some(matrix), Some(bias_vector)) = (weights.get(slot), bias.get(slot)) else {
+        return Err(InstructionModelError::WeightsIndexOutOfBounds { index: slot });
+    };
+    let (input_size, output_size) = (sizes[input], sizes[output]);
+    if matrix.len() != output_size {
+        return Err(InstructionModelError::WeightsRowSizeMismatch {
+            weights_rows: matrix.len(),
+            output_size,
+        });
+    }
+    if bias_vector.len() != output_size {
+        return Err(InstructionModelError::BiasOutputSizeMismatch {
+            bias_index: slot,
+            output_index: output,
+            bias_size: bias_vector.len(),
+            output_size,
+        });
+    }
+    if let Some(row) = matrix.iter().find(|row| row.len() != input_size) {
+        return Err(InstructionModelError::WeightsColumnSizeMismatch {
+            input_index: input,
+            weights_columns: row.len(),
+            input_size,
+        });
+    }
+    Ok(())
+}
+
+fn validate_same_sizes(
+    inputs: &[usize],
+    output: usize,
+    sizes: &[usize],
+) -> InstructionModelResult<()> {
+    if inputs.len() < 2 {
+        return Err(InstructionModelError::InsufficientInputBuffers);
+    }
+    match inputs.iter().find(|&&i| sizes[i] != sizes[output]) {
+        Some(&index) => Err(InstructionModelError::InputBufferSizeMismatch {
+            index,
+            actual_size: sizes[index],
+            expected_size: sizes[output],
+        }),
+        None => Ok(()),
+    }
+}
+
+fn validate_heads(inputs: &[usize], output: usize, sizes: &[usize]) -> InstructionModelResult<()> {
+    let &[data, heads] = inputs else {
+        return Err(InstructionModelError::InsufficientInputBuffers);
+    };
+    let (data_size, heads_size) = (sizes[data], sizes[heads]);
+    if heads_size == 0 || !data_size.is_multiple_of(heads_size) {
+        return Err(InstructionModelError::InvalidBufferHeadsSize {
+            data_size,
+            heads_size,
+        });
+    }
+    if sizes[output] != data_size {
+        return Err(InstructionModelError::InputBufferSizeMismatch {
+            index: data,
+            actual_size: data_size,
+            expected_size: sizes[output],
+        });
+    }
+    Ok(())
+}

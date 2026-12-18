@@ -144,12 +144,7 @@ mod tests {
             ],
             weights,
             bias,
-            parameters: None,
-            maps: None,
-            validation_data: None,
-            format_version: None,
-            sequence: None,
-            validation_sequences: None,
+            ..InstructionModelInfo::default()
         }
     }
 
