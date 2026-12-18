@@ -1,7 +1,7 @@
-//! Per-sequence state: key/value caches, scanner histories and the step buffer.
-
 use crate::errors::InstructionModelError;
-use crate::instruction_model_info::KvSlotInfo;
+
+mod cache;
+pub use cache::StepState;
 
 /// One feature scanner after some number of tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -12,128 +12,16 @@ pub(crate) struct ScannerState {
     pub(crate) index: u32,
 }
 
-/// Keys and values of one attention instruction, `[position][kv_heads][head_dim]`, with
-/// room for `max_positions` tokens.
-#[derive(Debug)]
-pub(crate) struct KvCache {
-    /// `kv_heads * head_dim`: values per position.
-    pub(crate) row: usize,
-    pub(crate) keys: Vec<f32>,
-    pub(crate) values: Vec<f32>,
-}
-
-/// The caches stateful instructions read and update during
-/// [`crate::SequenceModel::step`]: one key/value slot per CAUSAL_ATTENTION, one scanner
-/// history per SEGMENT_FEATURES, the number of tokens consumed and score scratch space.
-///
-/// Every entry is indexed by position, so dropping the tail (truncation, or a failed step
-/// that wrote past the current position) needs no undo.
-#[derive(Debug)]
-pub struct StepState {
-    pub(crate) position: usize,
-    pub(crate) slots: Vec<KvCache>,
-    /// `scanners[s][t]` is scanner `s` after `t` tokens; `[s][0]` is the empty scanner.
-    pub(crate) scanners: Vec<Vec<ScannerState>>,
-    /// One attention score per cached position.
-    pub(crate) scores: Vec<f32>,
-}
-
-impl StepState {
-    /// Tokens consumed before the current step.
-    pub fn position(&self) -> usize {
-        self.position
-    }
-
-    pub(crate) fn new(max_positions: usize, kv_slots: &[KvSlotInfo], scanners: usize) -> Self {
-        Self {
-            position: 0,
-            slots: kv_slots
-                .iter()
-                .map(|slot| {
-                    let row = slot.kv_heads * slot.head_dim;
-                    KvCache {
-                        row,
-                        keys: vec![0.0; row * max_positions],
-                        values: vec![0.0; row * max_positions],
-                    }
-                })
-                .collect(),
-            scanners: vec![vec![ScannerState::default(); max_positions + 1]; scanners],
-            scores: vec![0.0; max_positions],
-        }
-    }
-
-    /// Tokens the state can hold.
-    pub(crate) fn max_positions(&self) -> usize {
-        self.scores.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(max_positions: usize, scanners: usize) -> Self {
-        Self::new(max_positions, &[], scanners)
-    }
-
-    /// Slots given as `(kv_heads, head_dim)`.
-    #[cfg(test)]
-    pub(crate) fn for_test_slots(max_positions: usize, slots: &[(usize, usize)]) -> Self {
-        let slots: Vec<KvSlotInfo> = slots
-            .iter()
-            .map(|&(kv_heads, head_dim)| KvSlotInfo {
-                heads: kv_heads,
-                kv_heads,
-                head_dim,
-            })
-            .collect();
-        Self::new(max_positions, &slots, 0)
-    }
-}
-
-impl Clone for StepState {
-    /// Copies only the used prefix of each cache; the rest stays zeroed capacity.
-    fn clone(&self) -> Self {
-        let max_positions = self.max_positions();
-        let used = |values: &[f32], row: usize| {
-            let mut copy = vec![0.0; row * max_positions];
-            let end = self.position * row;
-            copy[..end].copy_from_slice(&values[..end]);
-            copy
-        };
-        Self {
-            position: self.position,
-            slots: self
-                .slots
-                .iter()
-                .map(|cache| KvCache {
-                    row: cache.row,
-                    keys: used(&cache.keys, cache.row),
-                    values: used(&cache.values, cache.row),
-                })
-                .collect(),
-            scanners: self
-                .scanners
-                .iter()
-                .map(|history| {
-                    let mut copy = vec![ScannerState::default(); history.len()];
-                    copy[..=self.position].copy_from_slice(&history[..=self.position]);
-                    copy
-                })
-                .collect(),
-            scores: vec![0.0; max_positions],
-        }
-    }
-}
-
 /// The caller-owned state of one sequence for a [`crate::SequenceModel`].
 ///
-/// It holds the key/value caches, the feature scanner history and the step buffer
-/// whose last part holds the logits returned by [`crate::SequenceModel::step`]. All
-/// storage is sized for `max_positions` when the state is created, so stepping does
-/// not allocate. Clones are independent and copy only the used prefix of the caches.
+/// Rolling attention slots retain only their active windows. A reset invalidates all
+/// retained rows. Steps use preallocated storage and clones have independent histories.
 #[derive(Debug, Clone)]
 pub struct SequenceState {
     pub(crate) fingerprint: u64,
     pub(crate) buffer: Vec<f32>,
     pub(crate) step: StepState,
+    pub(crate) rollback: Option<Box<StepState>>,
 }
 
 const MAGIC: &[u8; 4] = b"IMSQ";
@@ -142,18 +30,17 @@ const HEADER_LEN: usize = 4 + 4 + 8 + 8 + 4 + 4;
 const SCANNER_ENTRY_LEN: usize = 1 + 4 + 4;
 
 impl SequenceState {
-    /// Tokens consumed so far.
+    /// Absolute position, including inputs evicted from rolling caches.
     pub fn position(&self) -> usize {
         self.step.position
     }
 
-    /// Tokens the state can hold.
+    /// Maximum retained context. Rolling streams may continue beyond it.
     pub fn max_positions(&self) -> usize {
         self.step.max_positions()
     }
 
-    /// Drops every token after the first `position`, so the state continues exactly as
-    /// if only those tokens had been fed.
+    /// Rewinds to a prefix. After eviction a rolling stream can only reset or stay put.
     pub fn truncate(&mut self, position: usize) -> Result<(), InstructionModelError> {
         if position > self.step.position {
             return Err(InstructionModelError::TruncatePastPosition {
@@ -161,29 +48,42 @@ impl SequenceState {
                 position: self.step.position,
             });
         }
-        self.step.position = position;
+        if position == 0 {
+            self.reset();
+        } else if position < self.position() && self.step.evicted_at(self.position()) {
+            return Err(InstructionModelError::SequenceHistoryEvicted {
+                requested: position,
+                position: self.position(),
+            });
+        } else {
+            self.step.position = position;
+        }
         Ok(())
     }
 
     /// Forgets every token, as a new state would.
     pub fn reset(&mut self) {
         self.step.position = 0;
+        for history in &mut self.step.scanners {
+            history[0] = ScannerState::default();
+        }
     }
 
     /// Serializes the used part of the state (layout version 1, little-endian).
     ///
-    /// Layout: `b"IMSQ"`, `u32` layout version, `u64` model fingerprint, `u64` position,
-    /// `u32` slot count, `u32` scanner count; per slot the `position` cached keys then
-    /// values as `f32` (`[position][kv_heads][head_dim]`); per scanner `position + 1`
-    /// entries of `u8` flags (bit 0 previous token was a member, bit 1 it was in a run),
-    /// `u32` ordinal and `u32` index. Restore with [`crate::SequenceModel::state_from_bytes`].
+    /// The header stores the absolute position. Each slot stores its retained rows in
+    /// physical order. Restore with [`crate::SequenceModel::state_from_bytes`].
     pub fn to_bytes(&self) -> Vec<u8> {
         let position = self.step.position;
-        let cached: usize = self.step.slots.iter().map(|cache| cache.row).sum();
+        let cached: usize = self
+            .step
+            .slots
+            .iter()
+            .map(|cache| cache.used(position))
+            .sum();
+        let last = position.min(self.max_positions());
         let mut bytes = Vec::with_capacity(
-            HEADER_LEN
-                + 2 * 4 * position * cached
-                + self.step.scanners.len() * (position + 1) * SCANNER_ENTRY_LEN,
+            HEADER_LEN + 2 * 4 * cached + self.step.scanners.len() * (last + 1) * SCANNER_ENTRY_LEN,
         );
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&LAYOUT_VERSION.to_le_bytes());
@@ -193,13 +93,13 @@ impl SequenceState {
         bytes.extend_from_slice(&(self.step.scanners.len() as u32).to_le_bytes());
         for cache in &self.step.slots {
             for values in [&cache.keys, &cache.values] {
-                for value in &values[..position * cache.row] {
+                for value in &values[..cache.used(position)] {
                     bytes.extend_from_slice(&value.to_le_bytes());
                 }
             }
         }
         for history in &self.step.scanners {
-            for entry in &history[..=position] {
+            for entry in &history[..=last] {
                 bytes.push(u8::from(entry.prev_member) | (u8::from(entry.prev_run) << 1));
                 bytes.extend_from_slice(&entry.ordinal.to_le_bytes());
                 bytes.extend_from_slice(&entry.index.to_le_bytes());
@@ -232,23 +132,25 @@ impl SequenceState {
         }
         let position = usize::try_from(reader.u64()?)
             .ok()
-            .filter(|&position| position <= self.step.max_positions())
+            .filter(|&position| self.step.rolling || position <= self.step.max_positions())
             .ok_or_else(|| invalid("position exceeds max_positions"))?;
         if reader.u32()? as usize != self.step.slots.len()
             || reader.u32()? as usize != self.step.scanners.len()
         {
             return Err(invalid("slot or scanner count differs from the model"));
         }
+        let last = position.min(self.max_positions());
         for cache in &mut self.step.slots {
+            let used = cache.used(position);
             for values in [&mut cache.keys, &mut cache.values] {
-                let raw = reader.take(4 * position * cache.row)?;
+                let raw = reader.take(4 * used)?;
                 for (value, chunk) in values.iter_mut().zip(raw.as_chunks::<4>().0) {
                     *value = f32::from_le_bytes(*chunk);
                 }
             }
         }
         for history in &mut self.step.scanners {
-            for entry in &mut history[..=position] {
+            for entry in &mut history[..=last] {
                 let flags = reader.take(1)?[0];
                 if flags > 0b11 {
                     return Err(invalid("unknown scanner flags"));

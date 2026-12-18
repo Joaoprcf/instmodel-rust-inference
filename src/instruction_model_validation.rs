@@ -14,11 +14,21 @@ pub(crate) const MAX_WEIGHT_SIZE: usize = 10_000_000;
 pub(crate) fn calculate_feature_size(
     instruction_model_info: &InstructionModelInfo,
 ) -> InstructionModelResult<usize> {
-    let Some(features) = &instruction_model_info.features else {
+    let Some(features) = instruction_model_info
+        .features
+        .as_ref()
+        .filter(|names| !names.is_empty())
+    else {
         return instruction_model_info
             .feature_size
             .ok_or(InstructionModelError::MissingFeatures);
     };
+    let total_size = feature_width(features)?;
+    validate_declared_feature_size(instruction_model_info.feature_size, total_size)?;
+    Ok(total_size)
+}
+
+pub(crate) fn feature_width(features: &[String]) -> InstructionModelResult<usize> {
     let mut total_size = 0usize;
     for feature in features {
         let invalid = || InstructionModelError::InvalidFeatureFormat {
@@ -29,7 +39,10 @@ pub(crate) fn calculate_feature_size(
             None => 1,
             Some(open) => {
                 let number = feature[open + 1..].strip_suffix(']').ok_or_else(invalid)?;
-                if open == 0 || feature[..open].contains(']') || number.contains(['[', ']']) {
+                if open == 0
+                    || feature[..open].contains(']')
+                    || !number.bytes().all(|b| b.is_ascii_digit())
+                {
                     return Err(invalid());
                 }
                 match number.parse::<usize>() {
@@ -40,7 +53,6 @@ pub(crate) fn calculate_feature_size(
         };
         total_size = total_size.checked_add(count).ok_or_else(invalid)?;
     }
-    validate_declared_feature_size(instruction_model_info.feature_size, total_size)?;
     Ok(total_size)
 }
 
@@ -80,6 +92,9 @@ pub(crate) fn validate_inputs(
     if info.computation_buffer_sizes.is_empty() {
         return Err(InstructionModelError::NoLayersProvided);
     }
+    if info.computation_buffer_sizes.first() == Some(&0) {
+        return Err(InstructionModelError::InvalidLayerSize);
+    }
     if info.bias.len() != info.weights.len() {
         return Err(InstructionModelError::BiasWeightsMismatch);
     }
@@ -108,6 +123,25 @@ pub(crate) fn validate_inputs(
         });
     }
 
+    if let Some(slices) = &info.output_slices {
+        let width = *info
+            .computation_buffer_sizes
+            .last()
+            .ok_or(InstructionModelError::NoLayersProvided)?;
+        for (name, &[offset, length]) in slices {
+            if name.is_empty()
+                || length == 0
+                || offset.checked_add(length).is_none_or(|end| end > width)
+            {
+                return Err(InstructionModelError::InvalidOutputSlice {
+                    name: name.clone(),
+                    offset,
+                    length,
+                    width,
+                });
+            }
+        }
+    }
     let feature_size = calculate_feature_size(info)?;
     validate_feature_size(feature_size, &info.computation_buffer_sizes)?;
     validate_validation_data_lengths(info.validation_data.as_ref())?;
@@ -192,21 +226,51 @@ pub(crate) use instruction::validate_instruction;
 /// Largest key/value cache, in f32 values per state (1 GiB).
 pub(crate) const MAX_KV_CACHE_VALUES: usize = 1 << 28;
 
-/// Checks the `sequence` block against the buffer layout: the token buffer has size 1,
-/// the logits buffer one entry per vocabulary token, and the caches fit in memory.
 pub(crate) fn validate_sequence_info(
     sequence: &SequenceInfo,
     sizes: &[usize],
+    feature_size: usize,
 ) -> InstructionModelResult<()> {
     let invalid = |reason: String| Err(InstructionModelError::InvalidSequenceInfo { reason });
-    if sizes.first() != Some(&1) {
-        return invalid("buffer 0 must have size 1 (the token id)".to_string());
-    }
-    let logits = sizes[sizes.len() - 1];
-    if sequence.vocabulary.len() != logits {
+    let width = sequence.input_size.unwrap_or(1);
+    if width == 0 || sizes.first() != Some(&width) || feature_size != width {
         return invalid(format!(
-            "vocabulary has {} tokens but the logits buffer has {logits} values",
+            "input width {width}, buffer 0 {:?}, feature_size {feature_size}",
+            sizes.first()
+        ));
+    }
+    let outputs = *sizes
+        .last()
+        .ok_or(InstructionModelError::NoLayersProvided)?;
+    if let Some(names) = &sequence.output_names
+        && names.len() != outputs
+    {
+        return invalid(format!(
+            "{} output names for {outputs} outputs",
+            names.len()
+        ));
+    }
+    let output_size = sequence.config.get("output_size").filter(|v| !v.is_null());
+    if sequence.input_size.is_some() {
+        if !sequence.vocabulary.is_empty() || sequence.scanners != 0 {
+            return invalid("continuous input cannot use a vocabulary or token scanners".into());
+        }
+    } else if sequence.vocabulary.is_empty()
+        || sequence.vocabulary.len() > MAX_COMPUTATION_BUFFER_SIZE
+        || (output_size.is_none()
+            && sequence.output_names.is_none()
+            && sequence.vocabulary.len() != outputs)
+    {
+        return invalid(format!(
+            "vocabulary has {} tokens for {outputs} outputs",
             sequence.vocabulary.len()
+        ));
+    }
+    if let Some(declared) = output_size
+        && declared.as_u64() != Some(outputs as u64)
+    {
+        return invalid(format!(
+            "config.output_size {declared} disagrees with {outputs} outputs"
         ));
     }
     if sequence.max_positions == 0 || sequence.max_positions >= u32::MAX as usize {
@@ -216,7 +280,6 @@ pub(crate) fn validate_sequence_info(
             sequence.max_positions
         ));
     }
-    let mut cache_values = 0usize;
     for (index, slot) in sequence.kv_slots.iter().enumerate() {
         if slot.heads == 0
             || slot.kv_heads == 0
@@ -227,21 +290,47 @@ pub(crate) fn validate_sequence_info(
                 "kv slot {index} needs heads, kv_heads and head_dim >= 1 with kv_heads dividing heads, got {slot:?}"
             ));
         }
-        let values = slot
-            .heads
-            .checked_add(slot.kv_heads.saturating_mul(2))
-            .and_then(|width| width.checked_mul(slot.head_dim))
-            .and_then(|_| slot.kv_heads.checked_mul(slot.head_dim))
-            .and_then(|row| row.checked_mul(2 * sequence.max_positions))
-            .filter(|&values| values <= MAX_KV_CACHE_VALUES);
-        cache_values = match values.and_then(|v| cache_values.checked_add(v)) {
-            Some(total) if total <= MAX_KV_CACHE_VALUES => total,
-            _ => {
-                return invalid(format!(
-                    "key/value caches exceed {MAX_KV_CACHE_VALUES} values per state"
-                ));
-            }
+        if slot
+            .kv_heads
+            .checked_mul(2)
+            .and_then(|kv| slot.heads.checked_add(kv))
+            .and_then(|heads| heads.checked_mul(slot.head_dim))
+            .is_none()
+        {
+            return invalid(format!("attention dimensions overflow for slot {index}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_cache(
+    sequence: &SequenceInfo,
+    windows: &[usize],
+    backup: bool,
+) -> InstructionModelResult<()> {
+    let scanner_values = sequence
+        .max_positions
+        .saturating_add(1)
+        .saturating_mul(sequence.scanners)
+        .saturating_mul(3);
+    let scores = windows.iter().copied().max().unwrap_or_default();
+    let mut values = scanner_values.saturating_add(scores);
+    for (slot, &window) in sequence.kv_slots.iter().zip(windows) {
+        let capacity = if sequence.rolling {
+            window
+        } else {
+            sequence.max_positions
         };
+        let row = slot.kv_heads * slot.head_dim;
+        values = values.saturating_add(row.saturating_mul(capacity).saturating_mul(2));
+    }
+    if backup {
+        values = values.saturating_mul(2);
+    }
+    if values > MAX_KV_CACHE_VALUES {
+        return Err(InstructionModelError::InvalidSequenceInfo {
+            reason: format!("state requires {values} values, maximum {MAX_KV_CACHE_VALUES}"),
+        });
     }
     Ok(())
 }

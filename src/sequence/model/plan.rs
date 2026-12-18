@@ -3,7 +3,42 @@ use crate::utils::dot::Dense;
 
 use super::FeedTail;
 
-/// True when any instruction may read unwritten buffer entries or write only part of a buffer.
+pub(super) fn windows(info: &InstructionModelInfo, sequence: &SequenceInfo) -> Vec<usize> {
+    let mut windows = vec![sequence.max_positions; sequence.kv_slots.len()];
+    for instruction in &info.instructions {
+        if let InstructionInfo::CausalAttention(ca) = instruction
+            && let Some(width) = ca.window
+        {
+            windows[ca.slot] = width;
+        }
+    }
+    windows
+}
+
+// Only dynamic embedding lookups can fail after cache writes in a validated program.
+pub(super) fn needs_rollback(info: &InstructionModelInfo, sequence: &SequenceInfo) -> bool {
+    if !sequence.rolling || (sequence.scanners == 0 && sequence.kv_slots.is_empty()) {
+        return false;
+    }
+    let mut bounds = vec![None; info.computation_buffer_sizes.len()];
+    if sequence.input_size.is_none() {
+        bounds[0] = Some(sequence.vocabulary.len());
+    }
+    for op in &info.instructions {
+        if let InstructionInfo::Embedding(e) = op
+            && bounds[e.input].is_none_or(|rows| rows > info.weights[e.weights].len())
+        {
+            return true;
+        }
+        bounds[op.output()] = match op {
+            InstructionInfo::SegmentFeatures(s) => Some(s.rows),
+            _ => None,
+        };
+    }
+    false
+}
+
+// Clear the scratch buffer only when an instruction could read a stale value.
 pub(super) fn needs_zero(instructions: &[InstructionInfo], sizes: &[usize]) -> bool {
     let mut written = vec![false; sizes.len()];
     written[0] = true;
@@ -27,7 +62,7 @@ pub(super) fn needs_zero(instructions: &[InstructionInfo], sizes: &[usize]) -> b
     !written[sizes.len() - 1]
 }
 
-/// Computes the shortest instruction prefix that leaves state bit-identical to `step`.
+// Every skipped instruction must be stateless and infallible.
 pub(super) fn plan_feed(
     info: &InstructionModelInfo,
     indexes: &[usize],
@@ -87,8 +122,7 @@ pub(super) fn plan_feed(
     )
 }
 
-/// FNV-1a 64 over everything that affects a step: buffer layout, instructions, weights,
-/// bias, parameters, maps and the sequence block's shapes and vocabulary.
+// Include behavior and layout, excluding labels and reference outputs.
 pub(super) fn fingerprint(info: &InstructionModelInfo) -> u64 {
     let mut hash = Fnv::default();
     hash.bytes(b"instmodel-sequence-v1");
@@ -127,6 +161,13 @@ pub(super) fn fingerprint(info: &InstructionModelInfo) -> u64 {
         }
     }
     if let Some(sequence) = &info.sequence {
+        if let Some(width) = sequence.input_size {
+            hash.bytes(b"features");
+            hash.usize(width);
+        }
+        if sequence.rolling {
+            hash.bytes(b"rolling");
+        }
         hash.usize(sequence.max_positions);
         hash.usize(sequence.scanners);
         hash.usize(sequence.kv_slots.len());

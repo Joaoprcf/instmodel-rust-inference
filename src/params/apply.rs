@@ -106,6 +106,7 @@ impl InstructionModel {
         Ok(InstructionModel {
             instructions,
             feature_size: self.feature_size,
+            output_slices: self.output_slices.clone(),
             computation_buffer_sizes: self.computation_buffer_sizes.clone(),
             computation_buffer_indexes: self.computation_buffer_indexes.clone(),
             output_index_start: self.output_index_start,

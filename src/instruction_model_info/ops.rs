@@ -290,14 +290,21 @@ pub struct SegmentFeaturesInstructionInfo {
 
 /// Causal self-attention for one token. `input` is `[q | k | v]` with `heads`,
 /// `kv_heads` and `kv_heads` heads of the slot's `head_dim`; k and v are appended to
-/// key/value slot `slot`, and query head `h` attends over every cached position of
+/// key/value slot `slot`, and query head `h` attends over the active window of
 /// key/value head `h / (heads / kv_heads)` with scale `head_dim^-0.5`. `output` holds
 /// `heads * head_dim` values.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CausalAttentionInstructionInfo {
     pub input: usize,
     pub output: usize,
     pub heads: usize,
     pub kv_heads: usize,
     pub slot: usize,
+    /// Includes the current position. Absent means the entire retained prefix.
+    #[serde(
+        default,
+        deserialize_with = "super::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window: Option<usize>,
 }

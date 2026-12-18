@@ -15,6 +15,18 @@ pub struct ValidationData {
 mod ops;
 pub use ops::*;
 
+/// Head names map to `[offset, length]` in the last buffer.
+pub type OutputSlices = std::collections::BTreeMap<String, [usize; 2]>;
+
+// A missing extension keeps legacy behavior. A present extension must have its declared type.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Shape of one key/value cache slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvSlotInfo {
@@ -24,18 +36,32 @@ pub struct KvSlotInfo {
 }
 
 /// The `sequence` block of a format-2 model: the state a step program carries between tokens.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SequenceInfo {
-    /// Token names; the logits buffer has one entry per token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocabulary: Vec<String>,
-    /// Tokens one state can hold.
+    /// A width selects continuous input. Token models omit it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_size: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_names: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rolling: bool,
     pub max_positions: usize,
     #[serde(default)]
     pub kv_slots: Vec<KvSlotInfo>,
     /// Number of SEGMENT_FEATURES scanners.
     #[serde(default)]
     pub scanners: usize,
-    /// Training configuration, kept for the caller.
+    /// Training configuration, including any custom output width.
     #[serde(default)]
     pub config: serde_json::Value,
     /// Free-form data for the caller (e.g. a decoding protocol).
@@ -43,11 +69,18 @@ pub struct SequenceInfo {
     pub metadata: serde_json::Value,
 }
 
-/// A token sequence with the reference next-token logits after every token.
+/// Token IDs and one reference output row per token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidationSequence {
     pub tokens: Vec<u32>,
     pub logits: Vec<Vec<f32>>,
+}
+
+/// Continuous inputs and readouts, one row per step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationFeatureSequence {
+    pub features: Vec<Vec<f32>>,
+    pub outputs: Vec<Vec<f32>>,
 }
 
 /// A model in the JSON format. At least one of `features`/`feature_size` is required; if both, they must agree.
@@ -79,11 +112,40 @@ pub struct InstructionModelInfo {
     /// Replayed by [`crate::SequenceModel::new`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_sequences: Option<Vec<ValidationSequence>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub validation_feature_sequences: Option<Vec<ValidationFeatureSequence>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_slices: Option<OutputSlices>,
+}
+
+pub(crate) fn output_slice<'a>(
+    slices: &OutputSlices,
+    name: &str,
+    output: &'a [f32],
+) -> Option<&'a [f32]> {
+    let &[offset, length] = slices.get(name)?;
+    if name.is_empty() || length == 0 {
+        return None;
+    }
+    output.get(offset..offset.checked_add(length)?)
 }
 
 impl InstructionModelInfo {
+    /// Borrows a named head from one output row.
+    pub fn output_slice<'a>(&self, name: &str, output: &'a [f32]) -> Option<&'a [f32]> {
+        output_slice(self.output_slices.as_ref()?, name, output)
+    }
+
     pub fn builder() -> InstructionModelInfoBuilder {
-        InstructionModelInfoBuilder::new()
+        InstructionModelInfoBuilder::default()
     }
 
     /// Sigmoid DOT model from `{feature: weight, "constant": bias}`; `feature_order`, if given,
@@ -134,128 +196,93 @@ impl InstructionModelInfo {
             })],
             weights: vec![vec![weights_row]],
             bias: vec![vec![bias]],
-            parameters: None,
-            maps: None,
-            validation_data: None,
-            format_version: None,
-            sequence: None,
-            validation_sequences: None,
+            ..Self::default()
         })
     }
 }
 
-/// Builder for InstructionModelInfo.
+/// Builds an instruction model with either named features or an explicit input width.
+#[derive(Default)]
 pub struct InstructionModelInfoBuilder {
-    features: Option<Vec<String>>,
-    feature_size: Option<usize>,
-    computation_buffer_sizes: Vec<usize>,
-    instructions: Vec<InstructionInfo>,
-    weights: Vec<Vec<Vec<f32>>>,
-    bias: Vec<Vec<f32>>,
-    parameters: Option<Vec<Vec<f32>>>,
-    maps: Option<Vec<HashMap<String, Vec<f32>>>>,
-    validation_data: Option<ValidationData>,
-    format_version: Option<u32>,
-    sequence: Option<SequenceInfo>,
-    validation_sequences: Option<Vec<ValidationSequence>>,
+    info: InstructionModelInfo,
 }
 
 impl InstructionModelInfoBuilder {
-    fn new() -> Self {
-        Self {
-            features: None,
-            feature_size: None,
-            computation_buffer_sizes: Vec::new(),
-            instructions: Vec::new(),
-            weights: Vec::new(),
-            bias: Vec::new(),
-            parameters: None,
-            maps: None,
-            validation_data: None,
-            format_version: None,
-            sequence: None,
-            validation_sequences: None,
-        }
-    }
-
     pub fn features(mut self, value: Vec<String>) -> Self {
-        self.features = Some(value);
+        self.info.features = Some(value);
         self
     }
 
     pub fn feature_size(mut self, value: usize) -> Self {
-        self.feature_size = Some(value);
+        self.info.feature_size = Some(value);
         self
     }
 
     pub fn computation_buffer_sizes(mut self, value: Vec<usize>) -> Self {
-        self.computation_buffer_sizes = value;
+        self.info.computation_buffer_sizes = value;
         self
     }
 
     pub fn instructions(mut self, value: Vec<InstructionInfo>) -> Self {
-        self.instructions = value;
+        self.info.instructions = value;
         self
     }
 
     pub fn weights(mut self, value: Vec<Vec<Vec<f32>>>) -> Self {
-        self.weights = value;
+        self.info.weights = value;
         self
     }
 
     pub fn bias(mut self, value: Vec<Vec<f32>>) -> Self {
-        self.bias = value;
+        self.info.bias = value;
         self
     }
 
     pub fn parameters(mut self, value: Vec<Vec<f32>>) -> Self {
-        self.parameters = Some(value);
+        self.info.parameters = Some(value);
         self
     }
 
     pub fn maps(mut self, value: Vec<HashMap<String, Vec<f32>>>) -> Self {
-        self.maps = Some(value);
+        self.info.maps = Some(value);
         self
     }
 
     pub fn validation_data(mut self, value: ValidationData) -> Self {
-        self.validation_data = Some(value);
+        self.info.validation_data = Some(value);
         self
     }
 
     pub fn format_version(mut self, value: u32) -> Self {
-        self.format_version = Some(value);
+        self.info.format_version = Some(value);
         self
     }
 
     pub fn sequence(mut self, value: SequenceInfo) -> Self {
-        self.sequence = Some(value);
+        self.info.sequence = Some(value);
         self
     }
 
     pub fn validation_sequences(mut self, value: Vec<ValidationSequence>) -> Self {
-        self.validation_sequences = Some(value);
+        self.info.validation_sequences = Some(value);
+        self
+    }
+
+    pub fn validation_feature_sequences(mut self, value: Vec<ValidationFeatureSequence>) -> Self {
+        self.info.validation_feature_sequences = Some(value);
+        self
+    }
+
+    pub fn output_slices(mut self, value: OutputSlices) -> Self {
+        self.info.output_slices = Some(value);
         self
     }
 
     pub fn build(self) -> Result<InstructionModelInfo, crate::errors::InstructionModelError> {
-        if self.features.is_none() && self.feature_size.is_none() {
+        if self.info.features.is_none() && self.info.feature_size.is_none() {
             return Err(crate::errors::InstructionModelError::MissingFeatures);
         }
 
-        Ok(InstructionModelInfo {
-            features: self.features,
-            feature_size: self.feature_size,
-            computation_buffer_sizes: self.computation_buffer_sizes,
-            instructions: self.instructions,
-            weights: self.weights,
-            bias: self.bias,
-            parameters: self.parameters,
-            maps: self.maps,
-            validation_data: self.validation_data,
-            format_version: self.format_version,
-            sequence: self.sequence,
-            validation_sequences: self.validation_sequences,
-        })
+        Ok(self.info)
     }
 }

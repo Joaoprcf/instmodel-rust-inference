@@ -1,27 +1,10 @@
-//! Weightless planning: DAG → ordered instruction list + buffer table +
-//! [`ParamLayout`].
-//!
-//! Two iterative passes (explicit stacks, no recursion):
-//!
-//! 1. **Consumer-edge counting** from the output — an op consuming the same
-//!    buffer twice counts two edges. The visited set doubles as the
-//!    reachability set for the unused-input check.
-//! 2. **Post-order emission** — declared inputs are pre-registered as buffers
-//!    `0..n`; nodes are memoized on `Rc` address, so fan-out compiles once.
-//!    In-place ops (activation / clip / add_const / mul_const) fuse onto their
-//!    input's buffer iff that buffer has exactly one consumer edge, is not a
-//!    declared input, and the node is not the graph output; otherwise a `COPY`
-//!    into a fresh buffer precedes the in-place instruction. Post-order
-//!    guarantees the output lands in the last computation buffer (the
-//!    executor's output convention); a declared-input output gets a trailing
-//!    `COPY`.
-
 use std::collections::{HashMap, HashSet};
 
 mod emit;
 
-use crate::errors::GraphError;
+use crate::errors::{GraphError, InstructionModelError};
 use crate::instruction_model_info::{CopyInstructionInfo, InstructionInfo};
+use crate::instruction_model_validation as validation;
 use crate::params::ParamLayout;
 
 use super::ModelGraph;
@@ -51,10 +34,12 @@ struct Planner {
     instructions: Vec<InstructionInfo>,
     parameters: Vec<Vec<f32>>,
     maps: Vec<HashMap<String, Vec<f32>>>,
-    /// Weight sharing: handle → slot (== DOT/ATTENTION `weights` index).
+    // Embeddings and dense readouts may share the same slot.
     visited_weights: HashMap<WeightId, usize>,
     /// `[out, in]` per slot, in first-seen (emission) order.
     weight_shapes: Vec<[usize; 2]>,
+    weight_values: usize,
+    buffer_values: usize,
 }
 
 /// Weightless planning pass: traversal + structural validation + layout.
@@ -71,12 +56,14 @@ pub(crate) fn plan(graph: &ModelGraph) -> Result<Plan, GraphError> {
         maps: Vec::new(),
         visited_weights: HashMap::new(),
         weight_shapes: Vec::new(),
+        weight_values: 0,
+        buffer_values: 0,
     };
 
     // Declared inputs occupy buffers 0..n and seed the visited map so the
     // traversal resolves them as leaves.
     let mut features: Vec<String> = Vec::new();
-    let mut feature_size = 0usize;
+    let mut all_named = true;
     for input in &graph.inputs {
         if input.size() == 0 {
             return Err(GraphError::ZeroSizedInput);
@@ -85,25 +72,27 @@ pub(crate) fn plan(graph: &ModelGraph) -> Result<Plan, GraphError> {
             return Err(GraphError::DuplicateInput);
         }
         let names = input.features();
-        if !names.is_empty() {
-            if names.len() != input.size() {
+        if names.is_empty() {
+            all_named = false;
+        } else {
+            let width = validation::feature_width(names).map_err(|error| match error {
+                InstructionModelError::InvalidFeatureFormat { feature } => {
+                    GraphError::InvalidFeatureName { name: feature }
+                }
+                other => other.into(),
+            })?;
+            if width != input.size() {
                 return Err(GraphError::FeatureNamesLengthMismatch {
                     expected: input.size(),
-                    got: names.len(),
+                    got: width,
                 });
             }
-            for name in names {
-                if name.contains('[') || name.contains(']') {
-                    return Err(GraphError::InvalidFeatureName { name: name.clone() });
-                }
-            }
         }
-        let index = planner.buffer_sizes.len();
-        planner.buffer_sizes.push(input.size());
+        let index = planner.alloc(input.size(), "input")?;
         states.insert(input.id(), VisitState::Done(index));
         features.extend(names.iter().cloned());
-        feature_size += input.size();
     }
+    let feature_size = planner.buffer_values;
 
     let (consumer_edges, reached) = count_consumer_edges(graph);
     for input in &graph.inputs {
@@ -189,13 +178,7 @@ pub(crate) fn plan(graph: &ModelGraph) -> Result<Plan, GraphError> {
         });
     }
 
-    // Only expose feature names when every input scalar is named; a partial
-    // list would disagree with `feature_size`.
-    let features = if features.len() == feature_size {
-        Some(features)
-    } else {
-        None
-    };
+    let features = all_named.then_some(features);
 
     Ok(Plan {
         layout: ParamLayout::from_shapes(&planner.weight_shapes),
@@ -232,6 +215,9 @@ impl Planner {
         if size == 0 {
             return Err(GraphError::ZeroSizedBuffer { op });
         }
+        self.buffer_values = self.buffer_values.saturating_add(size);
+        validation::validate_required_memory(self.buffer_values)
+            .map_err(InstructionModelError::from)?;
         let index = self.buffer_sizes.len();
         self.buffer_sizes.push(size);
         Ok(index)
@@ -249,6 +235,17 @@ impl Planner {
                 });
             }
             return Ok(slot);
+        }
+        let [rows, cols] = shape;
+        self.weight_values = self
+            .weight_values
+            .saturating_add(rows.saturating_mul(cols.saturating_add(1)));
+        if self.weight_values > validation::MAX_WEIGHT_SIZE {
+            return Err(InstructionModelError::WeightSizeExceedsLimit {
+                actual: self.weight_values,
+                max: validation::MAX_WEIGHT_SIZE,
+            }
+            .into());
         }
         let slot = self.weight_shapes.len();
         self.weight_shapes.push(shape);

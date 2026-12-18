@@ -168,3 +168,78 @@ fn self_consuming_op_counts_two_edges_and_disables_fusion() {
         InstructionInfo::ElemWiseBuffersAdd(info) if info.input == vec![1, 1]
     ));
 }
+
+#[test]
+fn embedding_can_share_a_dense_readout_and_honor_column_offsets() {
+    let graph = Graph::new();
+    let x = graph.input(2, None);
+    let id = graph.weight();
+    let embedded = graph.embedding_shared(&x, 3, 2, 1, id);
+    let y = graph.dense_shared(&embedded, 3, None, id);
+    let named = graph.named_model(vec![&x], &[("scores", &y)]).unwrap();
+    let theta = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.1, 0.2, 0.3];
+    let info = named.compile(&theta).unwrap();
+    assert_eq!(info.weights.len(), 1);
+    assert_eq!(info.instructions.len(), 2);
+    let mut model = named.to_model(&theta).unwrap();
+    let output = model.predict(&[12.0, 1.0]).unwrap();
+    assert_eq!(
+        model.output_slice("scores", &output).unwrap(),
+        [0.1, 1.2, 1.3]
+    );
+    model.apply_theta(&[0.0; 9]).unwrap();
+    assert_eq!(model.predict(&[12.0, 1.0]).unwrap(), [0.0; 3]);
+}
+
+#[test]
+fn invalid_table_dimensions_feature_names_and_heads_fail_before_allocation() {
+    let graph = Graph::new();
+    let x = graph.input(2, Some(vec!["position[2]".into()]));
+    for (rows, width, column) in [
+        (0, 2, 0),
+        (2, 0, 1),
+        (2, 2, 2),
+        (usize::MAX, 2, 1),
+        (2, usize::MAX, 1),
+    ] {
+        let y = graph.embedding(&x, rows, width, column);
+        assert!(graph.model(vec![&x], &y).compile_zeroed().is_err());
+    }
+    let y = graph.layer_norm(&x, Constant::Scalar(1.0), Constant::Scalar(0.0), f32::NAN);
+    assert!(matches!(
+        graph.model(vec![&x], &y).compile_zeroed(),
+        Err(GraphError::Model(
+            InstructionModelError::InvalidEpsilon { .. }
+        ))
+    ));
+    assert!(matches!(
+        graph.named_model(vec![&x], &[]),
+        Err(GraphError::NoOutputs)
+    ));
+    for heads in [[("a", &x), ("a", &x)], [("a", &x), ("", &x)]] {
+        assert!(matches!(
+            graph.named_model(vec![&x], &heads),
+            Err(GraphError::InvalidOutputName { .. })
+        ));
+    }
+    let malformed = graph.input(3, Some(vec!["v[+3]".into()]));
+    assert!(matches!(
+        graph.model(vec![&malformed], &malformed).weights_map(),
+        Err(GraphError::InvalidFeatureName { .. })
+    ));
+}
+
+#[test]
+fn named_heads_keep_declaration_order_and_allow_passthrough() {
+    let graph = Graph::new();
+    let x = graph.input(2, Some(vec!["xy[2]".into()]));
+    let sum = graph.reduce_sum(&x);
+    let model = graph
+        .named_model(vec![&x], &[("z", &sum), ("a", &x)])
+        .unwrap()
+        .to_model(&[])
+        .unwrap();
+    let row = model.predict(&[1.0, 2.0]).unwrap();
+    assert_eq!(model.output_slice("z", &row).unwrap(), [3.0]);
+    assert_eq!(model.output_slice("a", &row).unwrap(), [1.0, 2.0]);
+}

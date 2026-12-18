@@ -20,6 +20,7 @@ type BuiltInstructions = (Vec<Box<dyn Instruction>>, Vec<Vec<usize>>);
 /// Inference engine executing a validated instruction sequence over one unified buffer.
 pub struct InstructionModel {
     pub(crate) instructions: Vec<Box<dyn Instruction>>,
+    pub(crate) output_slices: crate::OutputSlices,
     pub(crate) feature_size: usize,
     pub(crate) computation_buffer_sizes: Vec<usize>,
     pub(crate) computation_buffer_indexes: Vec<usize>,
@@ -84,6 +85,7 @@ impl InstructionModel {
             )?;
         }
 
+        model.output_slices = instruction_model_info.output_slices.unwrap_or_default();
         Ok(model)
     }
 
@@ -125,7 +127,17 @@ impl InstructionModel {
                 buffer_last_nodes: Vec::new(),
             },
             theta_binding: None,
+            output_slices: crate::OutputSlices::new(),
         })
+    }
+
+    /// Borrows a named head from one output row.
+    pub fn output_slice<'a>(&self, name: &str, output: &'a [f32]) -> Option<&'a [f32]> {
+        crate::instruction_model_info::output_slice(&self.output_slices, name, output)
+    }
+
+    pub fn output_slices(&self) -> &crate::OutputSlices {
+        &self.output_slices
     }
 
     /// Feature count declared by `features` (`name[n]` counts n) or `feature_size`.
@@ -165,20 +177,21 @@ impl InstructionModel {
                 });
             }
 
+            temporary_buffer[input.len()..].fill(0.0);
             temporary_buffer[..input.len()].copy_from_slice(input);
             self.predict_with_buffer(&mut temporary_buffer)?;
 
-            // The error reports outputs up to and including the first mismatch.
-            let mut computed_output = Vec::new();
-            for j in 0..expected_output.len() {
-                let computed = temporary_buffer[self.output_index_start + j];
-                computed_output.push(computed);
-                if (expected_output[j] - computed).abs() > delta {
+            let actual = &temporary_buffer[self.output_index_start..self.output_index_end];
+            for (j, &computed) in actual.iter().enumerate() {
+                if !computed.is_finite()
+                    || !expected_output[j].is_finite()
+                    || (expected_output[j] - computed).abs() > delta
+                {
                     return Err(InstructionModelError::ValidationMismatch {
                         case_number: i,
                         inputs: input.clone(),
                         expected: expected_output.clone(),
-                        computed: computed_output,
+                        computed: actual[..=j].to_vec(),
                     });
                 }
             }

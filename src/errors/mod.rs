@@ -1,11 +1,13 @@
 //! Error types.
 
+mod bundle;
 mod evolution_error;
 mod graph_error;
 mod instruction_model_error;
 mod parallel_predict_error;
 mod validation_error;
 
+pub use bundle::BundleError;
 pub use evolution_error::EvolutionError;
 pub use graph_error::GraphError;
 pub use instruction_model_error::{

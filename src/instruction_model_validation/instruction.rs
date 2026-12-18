@@ -107,6 +107,21 @@ pub(crate) fn validate_instruction(
                     output_size: sizes[info.output],
                 });
             }
+            if info.size == 0 {
+                return Err(InstructionModelError::InvalidMapSize);
+            }
+            if info.default_value.len() != info.size {
+                return Err(InstructionModelError::DefaultValuesSizeMismatch {
+                    default_size: info.default_value.len(),
+                    data_size: info.size,
+                });
+            }
+            if let Some(value) = maps[info.map].values().find(|row| row.len() != info.size) {
+                return Err(InstructionModelError::MapValuesSizeMismatch {
+                    map_value_size: value.len(),
+                    data_size: info.size,
+                });
+            }
             Ok(())
         }
         InstructionInfo::ElemWiseBuffersAdd(info) => {
@@ -179,6 +194,16 @@ pub(crate) fn validate_instruction(
         }
         InstructionInfo::CausalAttention(info) => {
             let sequence = sequence.ok_or_else(|| missing_state(instruction))?;
+            if let Some(window) = info.window
+                && !(1..=sequence.max_positions).contains(&window)
+            {
+                return Err(InstructionModelError::InvalidSequenceInfo {
+                    reason: format!(
+                        "slot {} window {window} outside 1..={}",
+                        info.slot, sequence.max_positions
+                    ),
+                });
+            }
             let slot = sequence
                 .kv_slots
                 .get(info.slot)
@@ -192,7 +217,7 @@ pub(crate) fn validate_instruction(
                     slot_kv_heads: slot.kv_heads,
                 });
             }
-            // validate_sequence_info bounds these products by the cache size limit.
+            // validate_sequence_info checked the full query, key and value width.
             let input_size = (slot.heads + 2 * slot.kv_heads) * slot.head_dim;
             let output_size = slot.heads * slot.head_dim;
             if sizes[info.input] != input_size {

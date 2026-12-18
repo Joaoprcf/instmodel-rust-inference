@@ -71,3 +71,31 @@ fn stepping_does_not_allocate() {
         assert!(checksum.is_finite());
     }
 }
+
+#[test]
+fn rolling_token_and_feature_paths_do_not_allocate() {
+    use instmodel_inference::{BundleModel, ModelBundle};
+    let bundle = ModelBundle::from_slice(include_bytes!("fixtures/exports/tf.json")).unwrap();
+    let Some(BundleModel::Sequence(features)) = bundle.get("features") else {
+        panic!("expected features")
+    };
+    let Some(BundleModel::Sequence(tokens)) = bundle.get("tokens") else {
+        panic!("expected tokens")
+    };
+    let mut a = features.new_state();
+    let mut b = tokens.new_state();
+    let mut output = [0.0; 8];
+    let before = ALLOCATIONS.with(Cell::get);
+    for _ in 0..10 {
+        features.step_features(&mut a, &[0.1; 3]).unwrap();
+        features
+            .run_features(&mut a, &[0.2; 12], &mut output)
+            .unwrap();
+        features.feed_features(&mut a, &[0.3; 12]).unwrap();
+        tokens.step(&mut b, 0).unwrap();
+        tokens.run(&mut b, &[1, 2, 1, 0], &mut output).unwrap();
+        tokens.feed(&mut b, &[2, 1, 0, 1]).unwrap();
+    }
+    assert_eq!(ALLOCATIONS.with(Cell::get) - before, 0);
+    assert_eq!((a.position(), b.position()), (90, 90));
+}

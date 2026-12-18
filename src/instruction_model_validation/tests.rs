@@ -311,3 +311,27 @@ fn instruction_reference_errors() {
         assert!(check(&err), "{instruction}: {err}");
     }
 }
+
+#[test]
+fn rejects_malformed_map_rows_and_defaults() {
+    let model = |width: usize, default: &[f32]| {
+        InstructionModel::new(info(json!({
+            "feature_size": 1, "buffer_sizes": [1, 2], "weights": [], "bias": [],
+            "maps": [{"1": [2.0]}],
+            "instructions": [{"type":"MAP_TRANSFORM", "input":0, "output":1, "map":0,
+                "internal_input_index":0, "internal_output_index":0, "size":width, "default":default}]
+        })))
+    };
+    assert!(matches!(
+        model(0, &[]),
+        Err(InstructionModelError::InvalidMapSize)
+    ));
+    assert!(matches!(
+        model(1, &[]),
+        Err(InstructionModelError::DefaultValuesSizeMismatch { .. })
+    ));
+    assert!(matches!(
+        model(2, &[1.0, 2.0]),
+        Err(InstructionModelError::MapValuesSizeMismatch { .. })
+    ));
+}

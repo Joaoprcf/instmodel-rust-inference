@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use crate::activation::Activation;
 use crate::errors::GraphError;
 use crate::instruction_model::InstructionModel;
-use crate::instruction_model_info::InstructionModelInfo;
+use crate::instruction_model_info::{InstructionModelInfo, OutputSlices};
 use crate::params::ParamLayout;
 
 pub use buffer::Buffer;
@@ -57,7 +57,7 @@ impl Graph {
         }
     }
 
-    /// Declares an input of `size` scalars, optionally naming each scalar.
+    /// Declares an input of `size` scalars. A name like `point[3]` covers three scalars.
     ///
     /// Compiled feature names are exposed only when every input scalar of the
     /// whole graph is named.
@@ -98,9 +98,55 @@ impl Graph {
         )
     }
 
+    /// Looks up a rounded ID from `column` in a `rows` by `width` table.
+    pub fn embedding(&self, input: &Buffer, rows: usize, width: usize, column: usize) -> Buffer {
+        self.embedding_shared(input, rows, width, column, self.weight())
+    }
+
+    /// Shares a table with another embedding or a dense readout of matching shape.
+    pub fn embedding_shared(
+        &self,
+        input: &Buffer,
+        rows: usize,
+        width: usize,
+        column: usize,
+        weight: WeightId,
+    ) -> Buffer {
+        Buffer::produced(
+            width,
+            Op::Embedding {
+                weight,
+                rows,
+                column,
+            },
+            vec![input.clone()],
+        )
+    }
+
+    /// Normalizes across the input row. Gain and bias are constants outside the flat weights.
+    pub fn layer_norm(
+        &self,
+        input: &Buffer,
+        gain: Constant,
+        bias: Constant,
+        epsilon: f32,
+    ) -> Buffer {
+        Buffer::produced(
+            input.size(),
+            Op::LayerNorm {
+                gain,
+                bias,
+                epsilon,
+            },
+            vec![input.clone()],
+        )
+    }
+
     /// Concatenates `inputs` along the feature axis.
     pub fn concat(&self, inputs: &[&Buffer]) -> Buffer {
-        let size = inputs.iter().map(|buffer| buffer.size()).sum();
+        let size = inputs
+            .iter()
+            .fold(0usize, |n, b| n.saturating_add(b.size()));
         Buffer::produced(
             size,
             Op::Concat,
@@ -218,12 +264,46 @@ impl Graph {
         )
     }
 
+    /// Concatenates named heads in declaration order and records their output slices.
+    pub fn named_model(
+        &self,
+        inputs: Vec<&Buffer>,
+        heads: &[(&str, &Buffer)],
+    ) -> Result<ModelGraph, GraphError> {
+        let Some(&(_, first)) = heads.first() else {
+            return Err(GraphError::NoOutputs);
+        };
+        let mut slices = OutputSlices::new();
+        let mut offset = 0usize;
+        for &(name, head) in heads {
+            if name.is_empty() || slices.insert(name.into(), [offset, head.size()]).is_some() {
+                return Err(GraphError::InvalidOutputName { name: name.into() });
+            }
+            offset = offset.saturating_add(head.size());
+            crate::instruction_model_validation::validate_required_memory(offset)
+                .map_err(crate::errors::InstructionModelError::from)?;
+        }
+        let output = if heads.len() == 1 {
+            first.clone()
+        } else {
+            Buffer::produced(
+                offset,
+                Op::Concat,
+                heads.iter().map(|(_, head)| (*head).clone()).collect(),
+            )
+        };
+        let mut model = self.model(inputs, &output);
+        model.output_slices = Some(slices);
+        Ok(model)
+    }
+
     /// Finalizes the graph: `inputs` become computation buffers `0..n` in
     /// declaration order, `output` is the value the compiled model returns.
     pub fn model(&self, inputs: Vec<&Buffer>, output: &Buffer) -> ModelGraph {
         ModelGraph {
             inputs: inputs.into_iter().cloned().collect(),
             output: output.clone(),
+            output_slices: None,
         }
     }
 }
@@ -238,6 +318,7 @@ impl Default for Graph {
 pub struct ModelGraph {
     pub(crate) inputs: Vec<Buffer>,
     pub(crate) output: Buffer,
+    pub(crate) output_slices: Option<OutputSlices>,
 }
 
 impl ModelGraph {

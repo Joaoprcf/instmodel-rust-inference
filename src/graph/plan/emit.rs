@@ -3,8 +3,9 @@ use crate::instruction_model_info::{
     ActivationInstructionInfo, AddBufferHeadsInstructionInfo, AttentionInstructionInfo,
     ClipElementwiseInstructionInfo, CopyMaskedInstructionInfo, DotInstructionInfo,
     ElemWiseAddInstructionInfo, ElemWiseBuffersAddInstructionInfo,
-    ElemWiseBuffersMulInstructionInfo, ElemWiseMulInstructionInfo, MapTransformInstructionInfo,
-    MultiplyBufferHeadsInstructionInfo, ReduceSumInstructionInfo,
+    ElemWiseBuffersMulInstructionInfo, ElemWiseMulInstructionInfo, EmbeddingInstructionInfo,
+    LayerNormInstructionInfo, MapTransformInstructionInfo, MultiplyBufferHeadsInstructionInfo,
+    ReduceSumInstructionInfo,
 };
 
 impl Planner {
@@ -125,6 +126,57 @@ impl Planner {
                     }));
                 Ok(output)
             }
+            Op::Embedding {
+                weight,
+                rows,
+                column,
+            } => {
+                let input = input_indexes[0];
+                let width = self.buffer_sizes[input];
+                if *column >= width {
+                    return Err(GraphError::EmbeddingColumn {
+                        column: *column,
+                        width,
+                    });
+                }
+                if *rows == 0 {
+                    return Err(GraphError::ZeroSizedBuffer {
+                        op: "embedding table",
+                    });
+                }
+                let output = self.alloc(node.size(), "embedding")?;
+                let weights = self.weight_slot(*weight, [*rows, node.size()])?;
+                self.instructions
+                    .push(InstructionInfo::Embedding(EmbeddingInstructionInfo {
+                        input,
+                        output,
+                        weights,
+                        internal_input_index: *column,
+                    }));
+                Ok(output)
+            }
+            Op::LayerNorm {
+                gain,
+                bias,
+                epsilon,
+            } => {
+                if !epsilon.is_finite() || *epsilon < 0.0 {
+                    return Err(InstructionModelError::InvalidEpsilon { epsilon: *epsilon }.into());
+                }
+                let input = input_indexes[0];
+                let output = self.alloc(node.size(), "layer_norm")?;
+                let gain = self.push_constant(gain, node.size())?;
+                let bias = self.push_constant(bias, node.size())?;
+                self.instructions
+                    .push(InstructionInfo::LayerNorm(LayerNormInstructionInfo {
+                        input,
+                        output,
+                        gain,
+                        bias,
+                        epsilon: *epsilon,
+                    }));
+                Ok(output)
+            }
             Op::Concat => {
                 if input_indexes.is_empty() {
                     return Err(GraphError::InsufficientOperands {
@@ -133,7 +185,7 @@ impl Planner {
                         got: 0,
                     });
                 }
-                let total = input_indexes.iter().map(|&i| self.buffer_sizes[i]).sum();
+                let total = node.size();
                 let output = self.alloc(total, "concat")?;
                 let mut internal_index = 0usize;
                 for &input in &input_indexes {
