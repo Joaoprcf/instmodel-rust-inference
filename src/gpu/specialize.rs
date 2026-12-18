@@ -27,8 +27,8 @@ const HEADER_WEIGHTS_OFFSET_INDEX: usize = 7;
 const HEADER_PARAMS_OFFSET_INDEX: usize = 9;
 const HEADER_FULL_MODEL_SIZE_INDEX: usize = 12;
 
-const EXPECTED_MAGIC: u32 = 0x494D5047;
-const SUPPORTED_VERSION: u32 = 2;
+const EXPECTED_MAGIC: u32 = crate::gpu::gpu_model::GPU_MODEL_MAGIC;
+const SUPPORTED_VERSION: u32 = crate::gpu::gpu_model::GPU_MODEL_VERSION;
 const INSTRUCTION_FIELDS: usize = 8;
 
 /// Above this many multiply-accumulate terms a DOT is emitted as literal-bound

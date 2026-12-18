@@ -44,6 +44,8 @@ const OPCODE_ELEM_WISE_BUFFERS_MUL: u32 = 9u;
 const OPCODE_MULTIPLY_BUFFER_HEADS: u32 = 10u;
 const OPCODE_ADD_BUFFER_HEADS: u32 = 11u;
 const OPCODE_REDUCE_SUM: u32 = 12u;
+const OPCODE_LAYER_NORM: u32 = 13u;
+const OPCODE_EMBEDDING: u32 = 14u;
 
 // Read u32 value from f32 array at model_offset + field_index (bitcast)
 fn read_header_u32(model_offset: u32, field_index: u32) -> u32 {
@@ -230,6 +232,31 @@ fn predict(
                     input_ptr,
                     output_ptr,
                     data_size
+                );
+            }
+            case OPCODE_LAYER_NORM: {
+                // param0 = gain params offset, param1 = bias params offset, param2 = f32 bits of epsilon
+                execute_layer_norm(
+                    model_offset,
+                    compute_buffer,
+                    input_ptr,
+                    output_ptr,
+                    data_size,
+                    params_offset + param0,
+                    params_offset + param1,
+                    param2
+                );
+            }
+            case OPCODE_EMBEDDING: {
+                // param0 = weights offset (relative), param1 = row count
+                execute_embedding(
+                    model_offset,
+                    compute_buffer,
+                    input_ptr,
+                    output_ptr,
+                    data_size,
+                    weights_offset + param0,
+                    param1
                 );
             }
             default: {

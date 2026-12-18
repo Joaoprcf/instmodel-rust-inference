@@ -70,3 +70,19 @@ fn rejects_truncated_blob() {
     let err = get_specialized_wgsl_lanes(blob, 4).unwrap_err();
     assert!(matches!(err, GpuModelError::InvalidModelBinary { .. }));
 }
+
+#[test]
+fn specializes_layer_norm_and_embedding() {
+    use crate::graph::{Constant, Graph};
+
+    let g = Graph::new();
+    let x = g.input(2, None);
+    let emb = g.embedding(&x, 3, 2, 1);
+    let ln = g.layer_norm(&emb, Constant::Scalar(1.0), Constant::Scalar(0.0), 1e-5);
+    let info = g.model(vec![&x], &ln).compile_zeroed().unwrap();
+    let model = GpuModel::from_info(&info).unwrap();
+    let wgsl = get_specialized_wgsl_lanes(model.as_f32_slice(), 4).unwrap();
+    assert!(wgsl.contains("emb_row"));
+    assert!(wgsl.contains("ln_mean"));
+    assert!(wgsl.contains("ln_inv"));
+}

@@ -4,7 +4,7 @@
 mod common;
 
 use common::assert_close;
-use common::gpu::gpu_predict;
+use common::gpu::{gpu_predict, gpu_predict_specialized};
 use instmodel_inference::InstructionModel;
 use instmodel_inference::activation::Activation;
 use instmodel_inference::gpu::{GpuModel, get_instmodel_wgsl};
@@ -41,7 +41,7 @@ fn opcode_parity() {
     let three_inputs = [1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 100.0, 200.0, 300.0];
     let heads_input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 2.0, 10.0];
     let clip_input = [-2.0, -0.5, 0.5, 2.0];
-    let cases: [(&str, Build, &[f32], &[f32]); 9] = [
+    let cases: [(&str, Build, &[f32], &[f32]); 10] = [
         (
             "copy_masked",
             |g| {
@@ -129,12 +129,56 @@ fn opcode_parity() {
             &[1.0, 2.0, 3.0, 4.0, 5.0],
             &[15.0],
         ),
+        (
+            "layer_norm",
+            |g| {
+                let x = g.input(4, None);
+                let y = g.layer_norm(
+                    &x,
+                    Constant::PerElement(vec![1.0, 2.0, 1.0, -1.0]),
+                    Constant::PerElement(vec![0.0, 0.0, 1.0, 0.5]),
+                    0.5,
+                );
+                g.model(vec![&x], &y)
+            },
+            &[1.0, 2.0, 3.0, 6.0],
+            &[-1.0, -1.0, 1.0, -1.0],
+        ),
     ];
     for (name, build, input, expected) in cases {
         let info = build(&Graph::new())
             .compile(&[])
             .expect("graph compile failed");
         assert_parity(info, input, Some(expected), EXACT_TOLERANCE, name);
+    }
+
+    // Embedding (non-zero column + ties-to-even rounding) + LayerNorm + tied Dense readout.
+    let g = Graph::new();
+    let x = g.input(2, None);
+    let table = g.weight();
+    let emb = g.embedding_shared(&x, 4, 3, 1, table);
+    let normed = g.layer_norm(&emb, Constant::Scalar(1.5), Constant::Scalar(0.25), 1e-5);
+    let logits = g.dense_shared(&normed, 4, None, table);
+    let mg = g.model(vec![&x], &logits);
+    let layout = mg.weights_map().unwrap();
+    let theta: Vec<f32> = (0..layout.total).map(|k| (k as f32) * 0.2 - 1.0).collect();
+    let info = mg.compile(&theta).unwrap();
+    let cpu = InstructionModel::new(info.clone()).unwrap();
+    let gpu = GpuModel::from_info(&info).unwrap();
+    for id in [0.0f32, 0.5, 1.5, 2.5, 3.0] {
+        let input = [9.0, id];
+        let expected = cpu.predict(&input).unwrap();
+        if let Some(actual) = gpu_predict(&gpu, &input) {
+            assert_close(
+                &actual,
+                &expected,
+                DOT_TOLERANCE,
+                "embedding_ln_tied_interp",
+            );
+        }
+        if let Some(actual) = gpu_predict_specialized(&gpu, &input) {
+            assert_close(&actual, &expected, DOT_TOLERANCE, "embedding_ln_tied_spec");
+        }
     }
 }
 
@@ -204,8 +248,12 @@ fn instmodel_wgsl_includes_new_opcodes() {
         "fn execute_multiply_buffer_heads(",
         "fn execute_add_buffer_heads(",
         "fn execute_reduce_sum(",
+        "fn execute_layer_norm(",
+        "fn execute_embedding(",
         "const OPCODE_COPY_MASKED: u32 = 6u;",
         "const OPCODE_REDUCE_SUM: u32 = 12u;",
+        "const OPCODE_LAYER_NORM: u32 = 13u;",
+        "const OPCODE_EMBEDDING: u32 = 14u;",
         "const CLIP_BOUND_NONE: u32 = 0xffffffffu;",
     ] {
         assert!(wgsl.contains(needle), "generated WGSL missing `{needle}`");

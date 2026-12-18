@@ -1,30 +1,26 @@
 use super::*;
 
 impl Emitter<'_> {
-    /// Lane-sliced access to compute-buffer element `base + i` (a literal).
     fn cb(&self, base: u32, i: u32, idx: usize) -> Result<String, GpuModelError> {
         let index = in_range(base, i, self.cb_size, "buffer index", idx)?;
-        // index < cb_size, and cb_size * lanes was checked not to overflow.
         Ok(format!("compute_buffers[{}u + lane]", index * self.lanes))
     }
 
-    /// Weight read at the literal model-relative offset `base + i`.
     fn weight(&self, base: u32, i: u32, idx: usize) -> Result<String, GpuModelError> {
         let offset = in_range(base, i, self.full_size, "weight offset", idx)?;
         Ok(format!("model_data[model_offset + {offset}u]"))
     }
 
-    /// Baked constant at params-relative position `base + i`.
     fn param_f32(&self, base: u32, i: u32, idx: usize) -> Result<f32, GpuModelError> {
-        let relative = base.saturating_add(i);
-        let position = in_range(
+        let rel = base.saturating_add(i);
+        let pos = in_range(
             self.params_offset,
-            relative,
+            rel,
             self.full_size,
             "params offset",
             idx,
         )?;
-        self.blob.f32_at(position as usize)
+        self.blob.f32_at(pos as usize)
     }
 
     fn param_u32(&self, base: u32, i: u32, idx: usize) -> Result<u32, GpuModelError> {
@@ -72,6 +68,8 @@ impl Emitter<'_> {
             opcodes::MULTIPLY_BUFFER_HEADS => self.emit_buffer_heads(idx, inst, "*"),
             opcodes::ADD_BUFFER_HEADS => self.emit_buffer_heads(idx, inst, "+"),
             opcodes::REDUCE_SUM => self.emit_reduce_sum(idx, inst),
+            opcodes::LAYER_NORM => self.emit_layer_norm(idx, inst),
+            opcodes::EMBEDDING => self.emit_embedding(idx, inst),
             other => Err(inst_err(idx, format!("unknown opcode {other}"))),
         }
     }
@@ -120,8 +118,6 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// Literal-bound loop form for DOTs too large to unroll. Offsets and trip
-    /// counts are still compile-time constants; only decode is avoided.
     fn emit_dot_loop(
         &mut self,
         idx: usize,
@@ -129,34 +125,28 @@ impl Emitter<'_> {
         weights_base: u32,
         bias_base: u32,
     ) -> Result<(), GpuModelError> {
-        let output_size = inst.data_size;
-        let input_size = inst.param1;
+        let (output_size, input_size, activation) = (inst.data_size, inst.param1, inst.param2);
         let last_weight = bias_base.saturating_add(output_size.saturating_sub(1));
-        // Validate the extremes once; the loop body stays within them.
         self.weight(last_weight, 0, idx)?;
         self.cb(inst.input_ptr, input_size.saturating_sub(1), idx)?;
         self.cb(inst.output_ptr, output_size.saturating_sub(1), idx)?;
 
         let unroll_end = input_size & !3u32;
-        let activation = inst.param2;
         let store_value = if activation == activation_types::SOFTMAX {
             "s".to_string()
         } else {
             activation_expr(activation, "s".to_string(), idx)?
         };
-        let lanes = self.lanes;
-        let input_ptr = inst.input_ptr;
-        let output_ptr = inst.output_ptr;
+        let (lanes, input_ptr, output_ptr) = (self.lanes, inst.input_ptr, inst.output_ptr);
         self.line(&format!(
             "for (var o: u32 = 0u; o < {output_size}u; o = o + 1u) {{"
         ));
         self.line(&format!(
             "    let row = model_offset + {weights_base}u + o * {input_size}u;"
         ));
-        self.line("    var s0: f32 = 0.0;");
-        self.line("    var s1: f32 = 0.0;");
-        self.line("    var s2: f32 = 0.0;");
-        self.line("    var s3: f32 = 0.0;");
+        for k in 0..4u32 {
+            self.line(&format!("    var s{k}: f32 = 0.0;"));
+        }
         self.line("    var i: u32 = 0u;");
         self.line(&format!("    for (; i < {unroll_end}u; i = i + 4u) {{"));
         for k in 0..4u32 {
@@ -321,12 +311,85 @@ impl Emitter<'_> {
 
     fn emit_reduce_sum(&mut self, idx: usize, inst: &Inst) -> Result<(), GpuModelError> {
         self.check_elementwise_size(inst.data_size, idx)?;
-        let mut terms = Vec::with_capacity(inst.data_size as usize);
-        for i in 0..inst.data_size {
-            terms.push(self.cb(inst.input_ptr, i, idx)?);
-        }
+        let terms: Vec<String> = (0..inst.data_size)
+            .map(|i| self.cb(inst.input_ptr, i, idx))
+            .collect::<Result<_, _>>()?;
         let dst = self.cb(inst.output_ptr, 0, idx)?;
         self.line(&format!("{dst} = {};", balanced_tree(terms, "+")));
+        Ok(())
+    }
+
+    fn emit_layer_norm(&mut self, idx: usize, inst: &Inst) -> Result<(), GpuModelError> {
+        self.check_elementwise_size(inst.data_size, idx)?;
+        if inst.data_size == 0 {
+            return Err(inst_err(idx, "LAYER_NORM size must be positive"));
+        }
+        let epsilon = f32::from_bits(inst.param2);
+        if !(epsilon.is_finite() && epsilon >= 0.0) {
+            return Err(inst_err(
+                idx,
+                format!("invalid LAYER_NORM epsilon {epsilon}"),
+            ));
+        }
+        let n = f32_literal(inst.data_size as f32, idx)?;
+        let eps = f32_literal(epsilon, idx)?;
+        let inputs: Vec<String> = (0..inst.data_size)
+            .map(|i| self.cb(inst.input_ptr, i, idx))
+            .collect::<Result<_, _>>()?;
+        let diffs: Vec<String> = inputs
+            .iter()
+            .map(|s| format!("(({s} - ln_mean) * ({s} - ln_mean))"))
+            .collect();
+        self.line("{");
+        self.line(&format!(
+            "    let ln_mean = ({}) / {n};",
+            balanced_tree(inputs.clone(), "+")
+        ));
+        self.line(&format!(
+            "    let ln_var = ({}) / {n};",
+            balanced_tree(diffs, "+")
+        ));
+        self.line(&format!("    let ln_inv = 1.0 / sqrt(ln_var + {eps});"));
+        for (i, src) in inputs.iter().enumerate() {
+            let i = i as u32;
+            let dst = self.cb(inst.output_ptr, i, idx)?;
+            let gain = f32_literal(self.param_f32(inst.param0, i, idx)?, idx)?;
+            let bias = f32_literal(self.param_f32(inst.param1, i, idx)?, idx)?;
+            self.line(&format!(
+                "    {dst} = ({src} - ln_mean) * ln_inv * {gain} + {bias};"
+            ));
+        }
+        self.line("}");
+        Ok(())
+    }
+
+    fn emit_embedding(&mut self, idx: usize, inst: &Inst) -> Result<(), GpuModelError> {
+        self.check_elementwise_size(inst.data_size, idx)?;
+        let (rows, dim) = (inst.param1, inst.data_size);
+        if rows == 0 || dim == 0 {
+            return Err(inst_err(idx, "EMBEDDING rows and dim must be positive"));
+        }
+        let weights_base = self.weights_offset.saturating_add(inst.param0);
+        let last = rows
+            .checked_mul(dim)
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| inst_err(idx, "EMBEDDING table size overflow"))?;
+        self.weight(weights_base, last, idx)?;
+        let id_expr = self.cb(inst.input_ptr, 0, idx)?;
+        let max_row = f32_literal((rows - 1) as f32, idx)?;
+        self.line("{");
+        self.line(&format!("    let emb_raw = round({id_expr});"));
+        self.line(&format!(
+            "    let emb_row = u32(select(0.0, min(emb_raw, {max_row}), emb_raw >= 0.0));"
+        ));
+        self.line(&format!(
+            "    let emb_off = model_offset + {weights_base}u + emb_row * {dim}u;"
+        ));
+        for i in 0..dim {
+            let dst = self.cb(inst.output_ptr, i, idx)?;
+            self.line(&format!("    {dst} = model_data[emb_off + {i}u];"));
+        }
+        self.line("}");
         Ok(())
     }
 }
