@@ -1,4 +1,5 @@
-//! [`InstructionModel`]: validated, executable form of an [`InstructionModelInfo`].
+mod scratch;
+pub(crate) use scratch::ScratchPlan;
 
 use crate::errors::{InstructionModelError, InstructionModelResult, ParallelPredictResult};
 use crate::high_performance_execution_utils::ParallelExecutionGraph;
@@ -19,6 +20,7 @@ type BuiltInstructions = (Vec<Box<dyn Instruction>>, Vec<Vec<usize>>);
 
 /// Inference engine executing a validated instruction sequence over one unified buffer.
 pub struct InstructionModel {
+    pub(crate) scratch: ScratchPlan,
     pub(crate) instructions: Vec<Box<dyn Instruction>>,
     pub(crate) output_slices: crate::OutputSlices,
     pub(crate) feature_size: usize,
@@ -67,6 +69,11 @@ impl InstructionModel {
             &model.computation_buffer_sizes,
             None,
         )?;
+        model.scratch = ScratchPlan::new(
+            &instruction_model_info,
+            &model.computation_buffer_indexes,
+            feature_size,
+        );
         model.instructions = instructions;
         model.theta_binding = Some(ThetaBinding {
             layout: ParamLayout::from_info(&instruction_model_info)?,
@@ -114,6 +121,7 @@ impl InstructionModel {
         )?;
         let output_size = computation_buffer_sizes[computation_buffer_sizes.len() - 1];
         Ok(InstructionModel {
+            scratch: ScratchPlan::default(),
             instructions,
             feature_size,
             output_index_start: output_index_end.saturating_sub(output_size),
@@ -177,7 +185,6 @@ impl InstructionModel {
                 });
             }
 
-            temporary_buffer[input.len()..].fill(0.0);
             temporary_buffer[..input.len()].copy_from_slice(input);
             self.predict_with_buffer(&mut temporary_buffer)?;
 
@@ -217,6 +224,7 @@ impl InstructionModel {
             });
         }
 
+        self.scratch.initialize(unified_computation_buffer);
         for instruction in &self.instructions {
             instruction.apply(unified_computation_buffer)?;
         }
@@ -233,21 +241,16 @@ impl InstructionModel {
             });
         }
 
-        let output_size = self.computation_buffer_sizes[self.computation_buffer_sizes.len() - 1];
-
         PREDICT_SCRATCH_BUFFER.with(|scratch| {
             let mut scratch_buffer = scratch.borrow_mut();
             if scratch_buffer.len() < self.output_index_end {
                 scratch_buffer.resize(self.output_index_end, 0.0f32);
             }
-            scratch_buffer[..self.output_index_end].fill(0.0f32);
             scratch_buffer[..self.feature_size].copy_from_slice(input);
 
             self.predict_with_buffer(scratch_buffer.as_mut_slice())?;
 
-            let output_start = self.output_index_start;
-            let output_end = output_start + output_size;
-            Ok(scratch_buffer[output_start..output_end].to_vec())
+            Ok(scratch_buffer[self.output_index_start..self.output_index_end].to_vec())
         })
     }
 

@@ -38,30 +38,6 @@ pub(super) fn needs_rollback(info: &InstructionModelInfo, sequence: &SequenceInf
     false
 }
 
-// Clear the scratch buffer only when an instruction could read a stale value.
-pub(super) fn needs_zero(instructions: &[InstructionInfo], sizes: &[usize]) -> bool {
-    let mut written = vec![false; sizes.len()];
-    written[0] = true;
-    for instruction in instructions {
-        if instruction
-            .get_inputs()
-            .iter()
-            .any(|&input| !written[input])
-        {
-            return true;
-        }
-        let full_write = match instruction {
-            InstructionInfo::Copy(c) => c.internal_index == 0 && sizes[c.input] == sizes[c.output],
-            _ => !instruction.supports_partial_write(),
-        };
-        if !full_write {
-            return true;
-        }
-        written[instruction.output()] = true;
-    }
-    !written[sizes.len() - 1]
-}
-
 // Every skipped instruction must be stateless and infallible.
 pub(super) fn plan_feed(
     info: &InstructionModelInfo,

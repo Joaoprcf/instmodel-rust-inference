@@ -131,9 +131,7 @@ impl SequenceModel {
         let feed = matches!(readout, Readout::Feed);
         for row in 0..count {
             let buffer = &mut state.buffer;
-            if self.needs_zero {
-                buffer.fill(0.0);
-            }
+            self.scratch.initialize(buffer);
             match inputs {
                 Inputs::Tokens(tokens) => buffer[0] = tokens[row] as f32,
                 Inputs::Features(rows) => {

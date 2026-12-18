@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::errors::{InstructionModelError, InstructionModelResult};
-use crate::instruction_model::build_instructions;
+use crate::instruction_model::{ScratchPlan, build_instructions};
 use crate::instruction_model_info::{InstructionModelInfo, OutputSlices, SequenceInfo};
 use crate::instruction_model_validation as validation;
 use crate::instructions::Instruction;
@@ -49,7 +49,7 @@ struct FeedTail {
 pub struct SequenceModel {
     instructions: Vec<Box<dyn Instruction>>,
     buffer_len: usize,
-    needs_zero: bool,
+    scratch: ScratchPlan,
     feed_prefix: usize,
     feed_tail: Option<FeedTail>,
     output: Range<usize>,
@@ -109,7 +109,7 @@ impl SequenceModel {
         let model = Self {
             instructions,
             buffer_len,
-            needs_zero: plan::needs_zero(&info.instructions, sizes),
+            scratch: ScratchPlan::new(&info, &indexes, feature_size),
             feed_prefix,
             feed_tail,
             output: output_start..buffer_len,

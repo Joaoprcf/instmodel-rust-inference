@@ -608,3 +608,34 @@ fn custom_token_width_can_be_declared_without_names() {
     assert_eq!(model.vocab_size(), 3);
     assert_eq!(model.output_names(), None);
 }
+
+#[test]
+fn partial_graph_heads_are_independent_across_reused_sample_buffers() {
+    use instmodel_inference::PredictConfig;
+    let info = serde_json::from_value(json!({
+        "feature_size":1,"buffer_sizes":[1,2],"weights":[],"bias":[],
+        "instructions":[
+            {"type":"COPY","input":0,"output":1,"internal_index":0},
+            {"type":"ACTIVATION","input":1,"activation":"SIGMOID"}
+        ],
+        "output_slices":{"score":[0,1],"other":[1,1]}
+    }))
+    .unwrap();
+    let model = InstructionModel::new(info).unwrap();
+    let batch = model
+        .predict_parallel(&[1.0, 2.0], PredictConfig::new().with_threads(1))
+        .unwrap();
+    for index in 0..2 {
+        assert_eq!(
+            model.output_slice("other", batch.get_result(index).unwrap()),
+            Some([0.5].as_slice())
+        );
+    }
+    let mut dirty = [1.0, 2.0, 3.0];
+    model
+        .try_clone()
+        .unwrap()
+        .predict_with_buffer(&mut dirty)
+        .unwrap();
+    assert_eq!(dirty[2], 0.5);
+}
