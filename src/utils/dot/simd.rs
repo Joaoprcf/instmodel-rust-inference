@@ -87,12 +87,17 @@ pub(super) unsafe fn gelu_avx2(values: *mut f32, len: usize) -> usize {
 }
 
 macro_rules! simd_kernels {
-    ($mod_name:ident, $feat:literal, $w:literal, $zero:ident, $set1:ident, $load:ident, $store:ident, $add:ident, $fmadd:ident, $hsum:expr) => {
+    ($mod_name:ident, $feat:literal, $w:literal, $has_avx2_half:literal, $zero:ident, $set1:ident, $load:ident, $store:ident, $add:ident, $fmadd:ident, $hsum:expr) => {
         pub(super) mod $mod_name {
             use super::*;
 
+            const HAS_AVX2_HALF: bool = $has_avx2_half;
+
             #[target_feature(enable = $feat)]
-            unsafe fn dot(a: *const f32, b: *const f32, len: usize) -> f32 {
+            pub(super) unsafe fn dot(a: *const f32, b: *const f32, len: usize) -> f32 {
+                if HAS_AVX2_HALF && len < $w {
+                    return unsafe { super::avx2::dot(a, b, len) };
+                }
                 let (mut a0, mut a1) = ($zero(), $zero());
                 let mut i = 0usize;
                 while i + 2 * $w <= len {
@@ -106,7 +111,14 @@ macro_rules! simd_kernels {
                     unsafe { a0 = $fmadd($load(a.add(i)), $load(b.add(i)), a0) };
                     i += $w;
                 }
-                let sum = ($hsum)($add(a0, a1));
+                let mut sum = ($hsum)($add(a0, a1));
+                if HAS_AVX2_HALF && i + 8 <= len {
+                    let prod = unsafe {
+                        _mm256_mul_ps(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)))
+                    };
+                    sum += hsum256(prod);
+                    i += 8;
+                }
                 unsafe { super::super::tail(a, b, i, len, sum) }
             }
 
@@ -134,6 +146,13 @@ macro_rules! simd_kernels {
                 }
                 unsafe {
                     let mut s = std::array::from_fn::<_, N, _>(|k| ($hsum)(a[k]));
+                    if HAS_AVX2_HALF && i + 8 <= cols {
+                        let x8 = _mm256_loadu_ps(input.add(i));
+                        for k in 0..N {
+                            s[k] += hsum256(_mm256_mul_ps(_mm256_loadu_ps(w[k].add(i)), x8));
+                        }
+                        i += 8;
+                    }
                     while i < cols {
                         let x = *input.add(i);
                         for k in 0..N {
@@ -156,6 +175,9 @@ macro_rules! simd_kernels {
                 rows: usize,
                 cols: usize,
             ) {
+                if HAS_AVX2_HALF && cols < $w {
+                    return unsafe { super::avx2::gemv(weights, bias, input, out, rows, cols) };
+                }
                 let mut r = 0usize;
                 while r + 8 <= rows {
                     unsafe { gemv_rows::<8>(weights, bias, input, out, r, cols) };
@@ -204,6 +226,13 @@ macro_rules! simd_kernels {
                 out: *mut f32,
                 len: usize,
             ) {
+                if HAS_AVX2_HALF && dim < $w {
+                    return unsafe {
+                        super::avx2::attend_values(
+                            scores, inv_sum, values, dim, row, offset, out, len,
+                        )
+                    };
+                }
                 let mut j = 0usize;
                 while j + 3 * $w <= dim {
                     let mut o = [$zero(); 3];
@@ -232,6 +261,21 @@ macro_rules! simd_kernels {
                     unsafe { $store(out.add(j), o0) };
                     j += $w;
                 }
+                if HAS_AVX2_HALF && j + 8 <= dim {
+                    let mut o8 = _mm256_setzero_ps();
+                    for t in 0..len {
+                        unsafe {
+                            let vw = _mm256_set1_ps(*scores.add(t) * inv_sum);
+                            o8 = _mm256_fmadd_ps(
+                                vw,
+                                _mm256_loadu_ps(values.add(t * row + offset + j)),
+                                o8,
+                            );
+                        }
+                    }
+                    unsafe { _mm256_storeu_ps(out.add(j), o8) };
+                    j += 8;
+                }
                 if j < dim {
                     for t in 0..len {
                         let w = unsafe { *scores.add(t) * inv_sum };
@@ -250,6 +294,7 @@ simd_kernels!(
     avx2,
     "avx2,fma",
     8,
+    false,
     _mm256_setzero_ps,
     _mm256_set1_ps,
     _mm256_loadu_ps,
@@ -262,6 +307,7 @@ simd_kernels!(
     avx512,
     "avx512f,avx2,fma",
     16,
+    true,
     _mm512_setzero_ps,
     _mm512_set1_ps,
     _mm512_loadu_ps,

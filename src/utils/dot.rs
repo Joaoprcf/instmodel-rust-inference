@@ -237,7 +237,13 @@ impl Dense {
 
     #[inline(always)]
     pub(crate) fn fill(&self, input: &[f32], out: &mut [f32]) {
-        let (rows, cols) = (out.len().min(self.bias.len()), self.cols.min(input.len()));
+        assert!(
+            input.len() >= self.cols,
+            "Dense::fill input length {} < cols {}",
+            input.len(),
+            self.cols
+        );
+        let (rows, cols) = (out.len().min(self.bias.len()), self.cols);
         if rows == 0 {
             return;
         }

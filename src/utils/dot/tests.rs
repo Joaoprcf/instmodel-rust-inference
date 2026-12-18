@@ -51,3 +51,113 @@ fn attend_weights_and_gelu_simd_preserve_nan() {
         assert!(values[1..].iter().all(|v| v.is_nan()));
     }
 }
+
+#[test]
+fn simd_kernels_match_scalar_across_small_and_odd_widths() {
+    for (rows, cols) in [
+        (1usize, 1usize),
+        (1, 8),
+        (3, 7),
+        (5, 16),
+        (16, 12),
+        (16, 72),
+        (24, 24),
+        (9, 24),
+        (17, 40),
+    ] {
+        let weights: Vec<Vec<f32>> = (0..rows)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| (((r * 31 + c * 17) % 23) as f32 - 11.0) * 0.1)
+                    .collect()
+            })
+            .collect();
+        let bias: Vec<f32> = (0..rows).map(|r| (r as f32) * 0.05 - 0.2).collect();
+        let input: Vec<f32> = (0..cols).map(|c| ((c % 13) as f32 - 6.0) * 0.15).collect();
+
+        let mut scalar = Dense::new(&weights, &bias);
+        scalar.kernel = DotKernel::Scalar;
+        let mut expected = vec![0.0; rows];
+        scalar.fill(&input, &mut expected);
+
+        for kernel in available_simd_kernels() {
+            let mut simd = Dense::new(&weights, &bias);
+            simd.kernel = kernel;
+            let mut actual = vec![0.0; rows];
+            simd.fill(&input, &mut actual);
+            for (r, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-5,
+                    "shape ({rows},{cols}) {kernel:?} row {r}: {a} vs {e}"
+                );
+            }
+        }
+    }
+
+    for dim in [1usize, 7, 8, 12, 16, 24, 40, 72] {
+        let len = 11usize;
+        let row = dim * 2;
+        let offset = dim;
+        let query: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.05 - 0.3).collect();
+        let keys: Vec<f32> = (0..len * row)
+            .map(|i| (((i * 13) % 19) as f32 - 9.0) * 0.07)
+            .collect();
+        let values: Vec<f32> = (0..len * row)
+            .map(|i| (((i * 17) % 21) as f32 - 10.0) * 0.06)
+            .collect();
+        let scale = (dim as f32).powf(-0.5);
+
+        let mut s_ref = vec![0.0; len];
+        let sum_ref = attend_weights(
+            DotKernel::Scalar,
+            &query,
+            &keys,
+            row,
+            offset,
+            scale,
+            &mut s_ref,
+        );
+        let mut out_ref = vec![0.0; dim];
+        attend_values(
+            DotKernel::Scalar,
+            &s_ref,
+            1.0 / sum_ref,
+            &values,
+            row,
+            offset,
+            &mut out_ref,
+        );
+
+        for kernel in available_simd_kernels() {
+            let mut s_got = vec![0.0; len];
+            let sum_got = attend_weights(kernel, &query, &keys, row, offset, scale, &mut s_got);
+            let mut out_got = vec![0.0; dim];
+            attend_values(
+                kernel,
+                &s_got,
+                1.0 / sum_got,
+                &values,
+                row,
+                offset,
+                &mut out_got,
+            );
+            for (j, (a, e)) in out_got.iter().zip(&out_ref).enumerate() {
+                assert!(
+                    (a - e).abs() <= 1e-5,
+                    "attend dim={dim} {kernel:?} j={j}: {a} vs {e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "Dense::fill input length 3 < cols 4")]
+fn dense_fill_panics_when_input_shorter_than_cols() {
+    let dense = Dense::new(
+        &[vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]],
+        &[0.0, 0.0],
+    );
+    let mut out = [0.0; 2];
+    dense.fill(&[1.0, 2.0, 3.0], &mut out);
+}
