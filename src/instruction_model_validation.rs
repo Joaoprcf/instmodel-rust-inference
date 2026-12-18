@@ -188,10 +188,9 @@ pub(crate) fn calculate_computation_buffer_indexes(
     computation_buffer_sizes: &[usize],
     computation_buffer_indexes: &mut Vec<usize>,
 ) -> InstructionModelResult<usize> {
-    computation_buffer_indexes.push(0);
-    let mut index = computation_buffer_sizes[0];
+    let mut index = 0usize;
 
-    for &computation_buffer_size in computation_buffer_sizes.iter().skip(1) {
+    for &computation_buffer_size in computation_buffer_sizes {
         if computation_buffer_size == 0 {
             return Err(InstructionModelError::InvalidLayerSize);
         }

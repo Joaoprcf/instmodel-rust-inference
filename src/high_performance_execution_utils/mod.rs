@@ -34,6 +34,8 @@ pub struct ParallelExecutionGraph {
 pub struct ParallelExecutionGraphBuilder<'a> {
     instructions: &'a [InstructionInfo],
     buffer_last_nodes: Vec<Vec<usize>>,
+    buffer_readers: Vec<Vec<usize>>,
+    output_read: Vec<bool>,
     nodes: Vec<ExecutionNode>,
     root_indices: Vec<usize>,
     current_index: usize,
@@ -45,6 +47,8 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
         Self {
             instructions,
             buffer_last_nodes: vec![Vec::new(); num_buffers],
+            buffer_readers: vec![Vec::new(); num_buffers],
+            output_read: Vec::with_capacity(instructions.len()),
             nodes: Vec::with_capacity(instructions.len()),
             root_indices: Vec::new(),
             current_index: 0,
@@ -84,14 +88,20 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
 
         let inst_index = self.current_index;
         let instruction_info = &self.instructions[inst_index];
+        let inputs = instruction_info.get_inputs();
         let output_index = instruction_info.output();
-        let parents: HashSet<usize> = instruction_info
-            .get_inputs()
-            .into_iter()
-            .flat_map(|input| self.buffer_last_nodes[input].iter().copied())
-            .collect();
+        let mut parents = HashSet::new();
+        for &input in &inputs {
+            for &writer in &self.buffer_last_nodes[input] {
+                parents.insert(writer);
+                self.output_read[writer] = true;
+            }
+        }
+        // WAR edges keep prior readers ahead of an overwrite of `output_index`.
+        parents.extend(self.buffer_readers[output_index].iter().copied());
 
         let new_node_idx = self.nodes.len();
+        self.output_read.push(false);
         self.nodes.push(ExecutionNode {
             instruction_index: inst_index,
             // Roots count as having one dependency so execution can treat all nodes alike.
@@ -110,7 +120,7 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
         } else {
             if let Some(&prev) = self.buffer_last_nodes[output_index]
                 .iter()
-                .find(|&&prev| self.nodes[prev].children.is_empty())
+                .find(|&&prev| !self.output_read[prev])
             {
                 return Err(UnusedComputationError {
                     instruction_index: prev,
@@ -119,6 +129,13 @@ impl<'a> ParallelExecutionGraphBuilder<'a> {
                 });
             }
             self.buffer_last_nodes[output_index] = vec![new_node_idx];
+        }
+
+        self.buffer_readers[output_index].clear();
+        for &input in &inputs {
+            if input != output_index && self.buffer_readers[input].last() != Some(&new_node_idx) {
+                self.buffer_readers[input].push(new_node_idx);
+            }
         }
 
         self.current_index += 1;
@@ -339,5 +356,39 @@ mod tests {
         assert!(builder.is_complete());
         assert!(!builder.step().unwrap());
         assert!(builder.build().unwrap().is_parallelizable);
+    }
+
+    #[test]
+    fn adds_war_edges_without_masking_unused_outputs() {
+        // Inst 0 reads buffer 0, inst 1 mutates buffer 0 in place: WAR edge 0 -> 1.
+        let graph = ParallelExecutionGraph::build(&[dot(0, 1), relu(0)], 2).unwrap();
+        assert_eq!(graph.root_indices, vec![0]);
+        assert_eq!(graph.nodes[0].children, vec![1]);
+        assert_eq!(graph.nodes[1].dependency_count, 1);
+        assert!(!graph.is_parallelizable());
+
+        // Parallel readers (1, 2) of buffer 1 must both finish before in-place overwrite 3.
+        let graph =
+            ParallelExecutionGraph::build(&[dot(0, 1), dot(1, 2), copy(1, 3), relu(1)], 4).unwrap();
+        assert_eq!(graph.root_indices, vec![0]);
+        assert_eq!(sorted(graph.nodes[0].children.clone()), vec![1, 2, 3]);
+        assert_eq!(graph.nodes[1].children, vec![3]);
+        assert_eq!(graph.nodes[2].children, vec![3]);
+        assert_eq!(graph.nodes[3].dependency_count, 3);
+
+        // Overwriting an unread in-place result still triggers UnusedComputationError.
+        let err = ParallelExecutionGraph::build(&[dot(0, 1), relu(1), dot(0, 1)], 2).unwrap_err();
+        assert_eq!(
+            (err.instruction_index, err.buffer_index, err.overwritten_by),
+            (1, 1, 2)
+        );
+
+        // A WAR edge from reader 1 to overwrite 2 must not hide that inst 1's output (buf 2) is unread.
+        let err = ParallelExecutionGraph::build(&[dot(0, 1), dot(1, 2), dot(0, 1), dot(0, 2)], 3)
+            .unwrap_err();
+        assert_eq!(
+            (err.instruction_index, err.buffer_index, err.overwritten_by),
+            (1, 2, 3)
+        );
     }
 }

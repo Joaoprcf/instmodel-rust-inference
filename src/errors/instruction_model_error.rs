@@ -191,6 +191,9 @@ pub enum InstructionModelError {
         data_size: usize,
     },
 
+    #[error("Map {map_index} contains non-integer key {key:?}")]
+    InvalidMapKey { map_index: usize, key: String },
+
     #[error("The weights at index {index} are not used")]
     UnusedWeights { index: usize },
 

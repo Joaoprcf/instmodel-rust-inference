@@ -74,6 +74,14 @@ fn buffer_layout_errors() {
     ));
     assert!(matches!(
         calculate_computation_buffer_indexes(&[0], &mut Vec::new()),
+        Err(InstructionModelError::InvalidLayerSize)
+    ));
+    assert!(matches!(
+        calculate_computation_buffer_indexes(&[0, 4], &mut Vec::new()),
+        Err(InstructionModelError::InvalidLayerSize)
+    ));
+    assert!(matches!(
+        calculate_computation_buffer_indexes(&[], &mut Vec::new()),
         Err(InstructionModelError::InvalidUnifiedBufferSize)
     ));
     assert_eq!(
@@ -247,6 +255,27 @@ fn instruction_reference_errors() {
             |e| matches!(e, E::InputBufferSizeMismatch { index: 1, .. }),
         ),
         (
+            json!({"type": "ATTENTION", "input": 0, "key": 1, "output": 0, "weights": 0}),
+            |e| matches!(e, E::SameInputOutputIndexes { instruction_type } if instruction_type == "ATTENTION"),
+        ),
+        (
+            json!({"type": "COPY_MASKED", "input": 0, "output": 0, "indexes": [1, 0]}),
+            |e| matches!(e, E::SameInputOutputIndexes { instruction_type } if instruction_type == "COPY_MASKED"),
+        ),
+        (
+            json!({"type": "REDUCE_SUM", "input": 0, "output": 1}),
+            |e| {
+                matches!(
+                    e,
+                    E::OutputBufferSizeMismatch {
+                        index: 1,
+                        actual_size: 2,
+                        expected_size: 1
+                    }
+                )
+            },
+        ),
+        (
             json!({"type": "DOT", "input": 0, "output": 0, "weights": 0}),
             |e| matches!(e, E::SameInputOutputIndexes { .. }),
         ),
@@ -333,5 +362,16 @@ fn rejects_malformed_map_rows_and_defaults() {
     assert!(matches!(
         model(2, &[1.0, 2.0]),
         Err(InstructionModelError::MapValuesSizeMismatch { .. })
+    ));
+
+    let bad_key = InstructionModel::new(info(json!({
+        "feature_size": 1, "buffer_sizes": [1, 1], "weights": [], "bias": [],
+        "maps": [{"not_an_int": [2.0]}],
+        "instructions": [{"type": "MAP_TRANSFORM", "input": 0, "output": 1, "map": 0,
+            "internal_input_index": 0, "internal_output_index": 0, "size": 1, "default": [0.0]}]
+    })));
+    assert!(matches!(
+        bad_key,
+        Err(InstructionModelError::InvalidMapKey { map_index: 0, key }) if key == "not_an_int"
     ));
 }

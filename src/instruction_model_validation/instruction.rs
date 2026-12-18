@@ -48,6 +48,11 @@ pub(crate) fn validate_instruction(
             validate_dense(info.weights, info.input, info.output, sizes, weights, bias)
         }
         InstructionInfo::Attention(info) => {
+            if info.input == info.output {
+                return Err(InstructionModelError::SameInputOutputIndexes {
+                    instruction_type: "ATTENTION".to_string(),
+                });
+            }
             let (query_size, output_size) = (sizes[info.input], sizes[info.output]);
             if query_size != output_size {
                 return Err(InstructionModelError::InputBufferSizeMismatch {
@@ -70,6 +75,11 @@ pub(crate) fn validate_instruction(
             Ok(())
         }
         InstructionInfo::CopyMasked(info) => {
+            if info.input == info.output {
+                return Err(InstructionModelError::SameInputOutputIndexes {
+                    instruction_type: "COPY_MASKED".to_string(),
+                });
+            }
             let (input_size, output_size) = (sizes[info.input], sizes[info.output]);
             if info.indexes.len() > output_size {
                 return Err(InstructionModelError::TooManyInternalIndexes {
@@ -122,6 +132,15 @@ pub(crate) fn validate_instruction(
                     data_size: info.size,
                 });
             }
+            if let Some(key) = maps[info.map]
+                .keys()
+                .find(|key| key.parse::<i32>().is_err())
+            {
+                return Err(InstructionModelError::InvalidMapKey {
+                    map_index: info.map,
+                    key: key.clone(),
+                });
+            }
             Ok(())
         }
         InstructionInfo::ElemWiseBuffersAdd(info) => {
@@ -134,7 +153,17 @@ pub(crate) fn validate_instruction(
             validate_heads(&info.input, info.output, sizes)
         }
         InstructionInfo::AddBufferHeads(info) => validate_heads(&info.input, info.output, sizes),
-        InstructionInfo::Activation(_) | InstructionInfo::ReduceSum(_) => Ok(()),
+        InstructionInfo::Activation(_) => Ok(()),
+        InstructionInfo::ReduceSum(info) => {
+            if sizes[info.output] != 1 {
+                return Err(InstructionModelError::OutputBufferSizeMismatch {
+                    index: info.output,
+                    actual_size: sizes[info.output],
+                    expected_size: 1,
+                });
+            }
+            Ok(())
+        }
         InstructionInfo::Embedding(info) => {
             let matrix = weights.get(info.weights).ok_or(
                 InstructionModelError::WeightsIndexOutOfBounds {
