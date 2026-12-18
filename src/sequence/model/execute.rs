@@ -11,6 +11,7 @@ enum Readout<'a> {
     Step,
     Feed,
     Rows(&'a mut [f32]),
+    Final,
 }
 
 impl SequenceModel {
@@ -53,6 +54,26 @@ impl SequenceModel {
         output: &mut [f32],
     ) -> Result<()> {
         self.execute(state, Inputs::Features(features), Readout::Rows(output))
+    }
+
+    /// Resets `state`, feeds prefix tokens, and borrows the final token's output without allocating.
+    pub fn predict_tokens<'s>(
+        &self,
+        state: &'s mut SequenceState,
+        tokens: &[u32],
+    ) -> Result<&'s [f32]> {
+        self.execute(state, Inputs::Tokens(tokens), Readout::Final)?;
+        Ok(&state.buffer[self.output.clone()])
+    }
+
+    /// Resets `state`, feeds prefix feature rows, and borrows the final row's output without allocating.
+    pub fn predict_features<'s>(
+        &self,
+        state: &'s mut SequenceState,
+        features: &[f32],
+    ) -> Result<&'s [f32]> {
+        self.execute(state, Inputs::Features(features), Readout::Final)?;
+        Ok(&state.buffer[self.output.clone()])
     }
 
     fn validate_rows(&self, inputs: &Inputs<'_>, single: bool) -> Result<usize> {
@@ -102,8 +123,17 @@ impl SequenceModel {
             });
         }
         let count = self.validate_rows(&inputs, matches!(readout, Readout::Step))?;
+        let is_final = matches!(readout, Readout::Final);
+        let width = self.input_size().unwrap_or(1);
+        if is_final && count == 0 {
+            return Err(Error::SequenceInputSize {
+                expected: width,
+                provided: 0,
+            });
+        }
         let saved = state.position();
-        let end = saved
+        let start = if is_final { 0 } else { saved };
+        let end = start
             .checked_add(count)
             .filter(|&end| self.rolling() || end <= self.max_positions())
             .ok_or(Error::SequenceFull {
@@ -123,13 +153,20 @@ impl SequenceModel {
             return Ok(());
         }
 
-        let backup = state.rollback.is_some() && state.step.evicted_at(end);
+        let backup =
+            state.rollback.is_some() && ((is_final && saved > 0) || state.step.evicted_at(end));
         if backup && let Some(scratch) = state.rollback.as_mut() {
             state.step.save_into(scratch);
         }
-        let width = self.input_size().unwrap_or(1);
-        let feed = matches!(readout, Readout::Feed);
+        if is_final {
+            state.reset();
+        }
         for row in 0..count {
+            let feed = match readout {
+                Readout::Feed => true,
+                Readout::Final => row + 1 < count,
+                Readout::Step | Readout::Rows(_) => false,
+            };
             let buffer = &mut state.buffer;
             self.scratch.initialize(buffer);
             match inputs {
@@ -141,8 +178,11 @@ impl SequenceModel {
             if let Err(error) = self.advance(state, feed) {
                 if backup && let Some(scratch) = state.rollback.as_mut() {
                     std::mem::swap(&mut state.step, scratch);
+                } else if saved == 0 {
+                    state.reset();
+                } else {
+                    state.step.position = saved;
                 }
-                state.step.position = saved;
                 return Err(error);
             }
             if let Readout::Rows(out) = &mut readout {

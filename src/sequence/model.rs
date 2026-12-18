@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::errors::{InstructionModelError, InstructionModelResult};
-use crate::instruction_model::{ScratchPlan, build_instructions};
+use crate::instruction_model::ScratchPlan;
 use crate::instruction_model_info::{InstructionModelInfo, OutputSlices, SequenceInfo};
 use crate::instruction_model_validation as validation;
 use crate::instructions::Instruction;
@@ -98,7 +98,7 @@ impl SequenceModel {
         let mut indexes = Vec::with_capacity(sizes.len());
         let buffer_len = validation::calculate_computation_buffer_indexes(sizes, &mut indexes)?;
         validation::validate_required_memory(buffer_len)?;
-        let (instructions, _) = build_instructions(&info, &indexes, sizes, Some(sequence))?;
+        let instructions = plan::build_instructions(&info, &indexes, sizes, sequence)?;
         let windows = plan::windows(&info, sequence);
         let needs_rollback = plan::needs_rollback(&info, sequence);
         validation::validate_cache(sequence, &windows, needs_rollback)?;

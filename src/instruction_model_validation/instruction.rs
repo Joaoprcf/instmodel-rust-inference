@@ -2,19 +2,40 @@ use super::validate_buffer_index;
 use crate::errors::{InstructionModelError, InstructionModelResult};
 use crate::instruction_model_info::{InstructionInfo, SequenceInfo};
 use std::collections::HashMap;
-/// `offset + len <= size` without overflow.
+
 fn fits(offset: usize, len: usize, size: usize) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= size)
 }
 
-/// Checks every buffer, weight, parameter, map and sequence-state reference of one
-/// instruction, so that execution stays inside the buffers it names (the CPU and GPU
-/// executors rely on this). Stateful instructions need `sequence`.
+pub(crate) enum WeightsRef<'a> {
+    Jagged(&'a [Vec<Vec<f32>>], &'a [Vec<f32>]),
+    Shapes(&'a [[usize; 2]]),
+}
+
+/// Checks every buffer, weight, parameter, map and sequence-state reference of one instruction.
 pub(crate) fn validate_instruction(
     instruction: &InstructionInfo,
     sizes: &[usize],
     weights: &[Vec<Vec<f32>>],
     bias: &[Vec<f32>],
+    parameters: &[Vec<f32>],
+    maps: &[HashMap<String, Vec<f32>>],
+    sequence: Option<&SequenceInfo>,
+) -> InstructionModelResult<()> {
+    validate_instruction_ref(
+        instruction,
+        sizes,
+        WeightsRef::Jagged(weights, bias),
+        parameters,
+        maps,
+        sequence,
+    )
+}
+
+pub(crate) fn validate_instruction_ref(
+    instruction: &InstructionInfo,
+    sizes: &[usize],
+    weights: WeightsRef<'_>,
     parameters: &[Vec<f32>],
     maps: &[HashMap<String, Vec<f32>>],
     sequence: Option<&SequenceInfo>,
@@ -45,7 +66,7 @@ pub(crate) fn validate_instruction(
                     instruction_type: "DOT".to_string(),
                 });
             }
-            validate_dense(info.weights, info.input, info.output, sizes, weights, bias)
+            validate_dense(info.weights, info.input, info.output, sizes, weights)
         }
         InstructionInfo::Attention(info) => {
             if info.input == info.output {
@@ -61,7 +82,7 @@ pub(crate) fn validate_instruction(
                     expected_size: output_size,
                 });
             }
-            validate_dense(info.weights, info.key, info.output, sizes, weights, bias)
+            validate_dense(info.weights, info.key, info.output, sizes, weights)
         }
         InstructionInfo::Copy(info) => {
             let (data_size, output_size) = (sizes[info.input], sizes[info.output]);
@@ -165,22 +186,35 @@ pub(crate) fn validate_instruction(
             Ok(())
         }
         InstructionInfo::Embedding(info) => {
-            let matrix = weights.get(info.weights).ok_or(
-                InstructionModelError::WeightsIndexOutOfBounds {
-                    index: info.weights,
-                },
-            )?;
+            let width = sizes[info.output];
+            let bad_col = match weights {
+                WeightsRef::Jagged(matrices, _) => matrices
+                    .get(info.weights)
+                    .ok_or(InstructionModelError::WeightsIndexOutOfBounds {
+                        index: info.weights,
+                    })?
+                    .iter()
+                    .find(|row| row.len() != width)
+                    .map(Vec::len),
+                WeightsRef::Shapes(shapes) => {
+                    let &[rows, cols] = shapes.get(info.weights).ok_or(
+                        InstructionModelError::WeightsIndexOutOfBounds {
+                            index: info.weights,
+                        },
+                    )?;
+                    (rows > 0 && cols != width).then_some(cols)
+                }
+            };
             if info.internal_input_index >= sizes[info.input] {
                 return Err(InstructionModelError::InternalInputIndexOutOfBounds {
                     index: info.internal_input_index,
                 });
             }
-            let width = sizes[info.output];
-            if let Some(row) = matrix.iter().find(|row| row.len() != width) {
+            if let Some(expected_size) = bad_col {
                 return Err(InstructionModelError::OutputBufferSizeMismatch {
                     index: info.output,
                     actual_size: width,
-                    expected_size: row.len(),
+                    expected_size,
                 });
             }
             Ok(())
@@ -279,31 +313,42 @@ fn validate_dense(
     input: usize,
     output: usize,
     sizes: &[usize],
-    weights: &[Vec<Vec<f32>>],
-    bias: &[Vec<f32>],
+    weights: WeightsRef<'_>,
 ) -> InstructionModelResult<()> {
-    let (Some(matrix), Some(bias_vector)) = (weights.get(slot), bias.get(slot)) else {
-        return Err(InstructionModelError::WeightsIndexOutOfBounds { index: slot });
-    };
     let (input_size, output_size) = (sizes[input], sizes[output]);
-    if matrix.len() != output_size {
+    let (rows, bias_size, bad_col) = match weights {
+        WeightsRef::Jagged(matrices, biases) => {
+            let (Some(m), Some(b)) = (matrices.get(slot), biases.get(slot)) else {
+                return Err(InstructionModelError::WeightsIndexOutOfBounds { index: slot });
+            };
+            let bad = m.iter().find(|r| r.len() != input_size).map(Vec::len);
+            (m.len(), b.len(), bad)
+        }
+        WeightsRef::Shapes(shapes) => {
+            let &[r, c] = shapes
+                .get(slot)
+                .ok_or(InstructionModelError::WeightsIndexOutOfBounds { index: slot })?;
+            (r, r, (c != input_size).then_some(c))
+        }
+    };
+    if rows != output_size {
         return Err(InstructionModelError::WeightsRowSizeMismatch {
-            weights_rows: matrix.len(),
+            weights_rows: rows,
             output_size,
         });
     }
-    if bias_vector.len() != output_size {
+    if bias_size != output_size {
         return Err(InstructionModelError::BiasOutputSizeMismatch {
             bias_index: slot,
             output_index: output,
-            bias_size: bias_vector.len(),
+            bias_size,
             output_size,
         });
     }
-    if let Some(row) = matrix.iter().find(|row| row.len() != input_size) {
+    if let Some(weights_columns) = bad_col {
         return Err(InstructionModelError::WeightsColumnSizeMismatch {
             input_index: input,
-            weights_columns: row.len(),
+            weights_columns,
             input_size,
         });
     }

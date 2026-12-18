@@ -86,15 +86,7 @@ pub(crate) fn validate_inputs(
     instruction_model_info: &InstructionModelInfo,
 ) -> InstructionModelResult<usize> {
     let info = instruction_model_info;
-    if info.features.is_none() && info.feature_size.is_none() {
-        return Err(InstructionModelError::MissingFeatures);
-    }
-    if info.computation_buffer_sizes.is_empty() {
-        return Err(InstructionModelError::NoLayersProvided);
-    }
-    if info.computation_buffer_sizes.first() == Some(&0) {
-        return Err(InstructionModelError::InvalidLayerSize);
-    }
+    validate_header_and_layers(info)?;
     if info.bias.len() != info.weights.len() {
         return Err(InstructionModelError::BiasWeightsMismatch);
     }
@@ -105,7 +97,7 @@ pub(crate) fn validate_inputs(
         return Err(InstructionModelError::TooManyWeightsForInstructions);
     }
 
-    let mut calculated_size = 0;
+    let mut calculated_size = 0usize;
     for (i, (bias_vec, weights)) in info.bias.iter().zip(&info.weights).enumerate() {
         if bias_vec.len() != weights.len() {
             return Err(InstructionModelError::BiasWeightsSizeMismatch {
@@ -114,11 +106,49 @@ pub(crate) fn validate_inputs(
                 weights_size: weights.len(),
             });
         }
-        calculated_size += bias_vec.len() + weights.iter().map(Vec::len).sum::<usize>();
+        calculated_size = calculated_size
+            .saturating_add(bias_vec.len())
+            .saturating_add(weights.iter().map(Vec::len).sum::<usize>());
     }
-    if calculated_size > MAX_WEIGHT_SIZE {
+    validate_topology_tail(info, calculated_size)
+}
+
+/// Model-level checks for flat-θ construction (weights/bias come from `theta` and `layout`).
+pub(crate) fn validate_topology_inputs(
+    info: &InstructionModelInfo,
+    slot_count: usize,
+    weight_values: usize,
+) -> InstructionModelResult<usize> {
+    validate_header_and_layers(info)?;
+    if info.instructions.is_empty() {
+        return Err(InstructionModelError::NoInstructionsProvided);
+    }
+    if slot_count > info.instructions.len() {
+        return Err(InstructionModelError::TooManyWeightsForInstructions);
+    }
+    validate_topology_tail(info, weight_values)
+}
+
+fn validate_header_and_layers(info: &InstructionModelInfo) -> InstructionModelResult<()> {
+    if info.features.is_none() && info.feature_size.is_none() {
+        return Err(InstructionModelError::MissingFeatures);
+    }
+    if info.computation_buffer_sizes.is_empty() {
+        return Err(InstructionModelError::NoLayersProvided);
+    }
+    if info.computation_buffer_sizes.first() == Some(&0) {
+        return Err(InstructionModelError::InvalidLayerSize);
+    }
+    Ok(())
+}
+
+fn validate_topology_tail(
+    info: &InstructionModelInfo,
+    weight_values: usize,
+) -> InstructionModelResult<usize> {
+    if weight_values > MAX_WEIGHT_SIZE {
         return Err(InstructionModelError::WeightSizeExceedsLimit {
-            actual: calculated_size,
+            actual: weight_values,
             max: MAX_WEIGHT_SIZE,
         });
     }
@@ -220,7 +250,7 @@ pub(crate) fn validate_buffer_index(
 }
 
 mod instruction;
-pub(crate) use instruction::validate_instruction;
+pub(crate) use instruction::{WeightsRef, validate_instruction, validate_instruction_ref};
 
 /// Largest key/value cache, in f32 values per state (1 GiB).
 pub(crate) const MAX_KV_CACHE_VALUES: usize = 1 << 28;

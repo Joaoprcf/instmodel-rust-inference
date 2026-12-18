@@ -192,6 +192,74 @@ pub(crate) fn gelu_simd(values: &mut [f32]) -> usize {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod simd;
 
+/// Computes `out[r] = dot(weights[r * cols..(r + 1) * cols], input) + bias[r]`.
+#[inline(always)]
+pub(crate) fn gemv_slice(
+    kernel: DotKernel,
+    weights: &[f32],
+    bias: &[f32],
+    cols: usize,
+    input: &[f32],
+    out: &mut [f32],
+) {
+    assert!(
+        input.len() >= cols,
+        "Dense::fill input length {} < cols {}",
+        input.len(),
+        cols
+    );
+    let rows = out.len().min(bias.len());
+    if rows == 0 {
+        return;
+    }
+    debug_assert!(weights.len() >= rows * cols);
+    let (w, b, x, o) = (
+        weights.as_ptr(),
+        bias.as_ptr(),
+        input.as_ptr(),
+        out.as_mut_ptr(),
+    );
+    // SAFETY: `weights` holds at least `rows * cols` values; `bias`, `input` and `out`
+    // hold at least `rows`, `cols` and `rows` values.
+    unsafe {
+        match kernel {
+            DotKernel::Scalar => gemv_scalar(w, b, x, o, rows, cols),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            DotKernel::Avx2Fma => simd::avx2::gemv(w, b, x, o, rows, cols),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            DotKernel::Avx512Fma => simd::avx512::gemv(w, b, x, o, rows, cols),
+        }
+    }
+}
+
+/// Writes `buf[src..src + cols] @ W^T + bias` into `buf[dst..dst + bias.len()]`.
+#[inline(always)]
+pub(crate) fn gemv_forward<'b>(
+    kernel: DotKernel,
+    weights: &[f32],
+    bias: &[f32],
+    cols: usize,
+    buf: &'b mut [f32],
+    src: usize,
+    dst: usize,
+) -> &'b mut [f32] {
+    let rows = bias.len();
+    if let Some((input, out)) = split_src_dst(buf, src, cols, dst, rows) {
+        gemv_slice(kernel, weights, bias, cols, input, out);
+    } else {
+        let input = buf[src..src + cols].to_vec();
+        gemv_slice(
+            kernel,
+            weights,
+            bias,
+            cols,
+            &input,
+            &mut buf[dst..dst + rows],
+        );
+    }
+    &mut buf[dst..dst + rows]
+}
+
 /// Row-major weight matrix plus bias: `out[r] = dot(weights[r], input) + bias[r]`.
 #[derive(Clone)]
 pub(crate) struct Dense {
@@ -215,56 +283,37 @@ impl Dense {
         self.bias.len()
     }
 
-    /// Weights of row `r`, or `None` past the last row.
-    pub(crate) fn row(&self, r: usize) -> Option<&[f32]> {
-        let start = r.checked_mul(self.cols)?;
-        self.weights.get(start..start.checked_add(self.cols)?)
+    /// Flat row-major weights (`rows * cols`).
+    pub(crate) fn weights(&self) -> &[f32] {
+        &self.weights
     }
 
     /// Writes the layer output for `buf[src..src + cols]` into `buf[dst..dst + rows]`
     /// and returns the output slice. Overlapping ranges read a copy of the input.
     #[inline(always)]
     pub(crate) fn forward<'b>(&self, buf: &'b mut [f32], src: usize, dst: usize) -> &'b mut [f32] {
-        let (cols, rows) = (self.cols, self.rows());
-        if let Some((input, out)) = split_src_dst(buf, src, cols, dst, rows) {
-            self.fill(input, out);
-        } else {
-            let input = buf[src..src + cols].to_vec();
-            self.fill(&input, &mut buf[dst..dst + rows]);
-        }
-        &mut buf[dst..dst + rows]
+        gemv_forward(
+            self.kernel,
+            &self.weights,
+            &self.bias,
+            self.cols,
+            buf,
+            src,
+            dst,
+        )
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn fill(&self, input: &[f32], out: &mut [f32]) {
-        assert!(
-            input.len() >= self.cols,
-            "Dense::fill input length {} < cols {}",
-            input.len(),
-            self.cols
+        gemv_slice(
+            self.kernel,
+            &self.weights,
+            &self.bias,
+            self.cols,
+            input,
+            out,
         );
-        let (rows, cols) = (out.len().min(self.bias.len()), self.cols);
-        if rows == 0 {
-            return;
-        }
-        debug_assert!(self.weights.len() >= rows * cols);
-        let (w, b, x, o) = (
-            self.weights.as_ptr(),
-            self.bias.as_ptr(),
-            input.as_ptr(),
-            out.as_mut_ptr(),
-        );
-        // SAFETY: `weights` holds `self.rows() * self.cols >= rows * cols` values; `bias`,
-        // `input` and `out` hold at least `rows`, `cols` and `rows` values.
-        unsafe {
-            match self.kernel {
-                DotKernel::Scalar => gemv_scalar(w, b, x, o, rows, cols),
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                DotKernel::Avx2Fma => simd::avx2::gemv(w, b, x, o, rows, cols),
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                DotKernel::Avx512Fma => simd::avx512::gemv(w, b, x, o, rows, cols),
-            }
-        }
     }
 
     fn check_len(&self, weights: usize, bias: usize) -> Result<(), InstructionModelError> {

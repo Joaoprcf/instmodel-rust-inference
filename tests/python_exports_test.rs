@@ -336,6 +336,107 @@ fn rolling_batches_restore_evicted_keys_and_scanners_after_late_embedding_failur
             Err(E::TokenOutOfVocabulary { .. })
         ));
         assert_eq!(state.to_bytes(), saved);
+        assert!(matches!(
+            model.predict_tokens(&mut state, &[0, 0, 1, 2]),
+            Err(E::EmbeddingIdOutOfRange { .. })
+        ));
+        assert_eq!(state.to_bytes(), saved);
+    }
+
+    // Non-rolling model also preserves state when predict_tokens fails mid-sequence.
+    let mut fixed_info: InstructionModelInfo = serde_json::from_value(json!({
+        "feature_size":1, "format_version":2, "buffer_sizes":[1,2,3,1,3],
+        "instructions":[
+            {"type":"SEGMENT_FEATURES","input":0,"output":1,"scanner":0,"rows":4,"members":[1]},
+            {"type":"DOT","input":0,"output":2,"weights":0},
+            {"type":"CAUSAL_ATTENTION","input":2,"output":3,"heads":1,"kv_heads":1,"slot":0},
+            {"type":"EMBEDDING","input":0,"output":4,"weights":1}
+        ],
+        "weights":[[[1.0],[0.0],[1.0]],[[1.0,2.0,3.0],[0.0,1.0,2.0]]],
+        "bias":[[0.0,0.0,0.0],[0.0,0.0]],
+        "sequence":{"vocabulary":["a","b","c"], "max_positions":4,"rolling":false,"scanners":1,
+            "kv_slots":[{"heads":1,"kv_heads":1,"head_dim":1}]}
+    }))
+    .unwrap();
+    fixed_info.sequence.as_mut().unwrap().rolling = false;
+    let fixed = SequenceModel::new(fixed_info).unwrap();
+    let mut state = fixed.new_state();
+    fixed.feed(&mut state, &[1, 0]).unwrap();
+    let saved = state.to_bytes();
+    assert!(matches!(
+        fixed.predict_tokens(&mut state, &[0, 1, 2]),
+        Err(E::EmbeddingIdOutOfRange { .. })
+    ));
+    assert_eq!(state.to_bytes(), saved);
+    assert!(matches!(
+        fixed.predict_tokens(&mut state, &[]),
+        Err(E::SequenceInputSize {
+            expected: 1,
+            provided: 0
+        })
+    ));
+    assert_eq!(state.to_bytes(), saved);
+    assert!(matches!(
+        fixed.predict_tokens(&mut state, &[0, 0, 0, 0, 0]),
+        Err(E::SequenceFull { max_positions: 4 })
+    ));
+    assert_eq!(state.to_bytes(), saved);
+    // Valid one-shot call succeeds even when state is already full, because it resets first.
+    fixed.feed(&mut state, &[1, 1]).unwrap();
+    assert_eq!(state.position(), 4);
+    let one_shot = fixed
+        .predict_tokens(&mut state, &[1, 0, 1])
+        .unwrap()
+        .to_vec();
+    let mut ref_state = fixed.new_state();
+    fixed.feed(&mut ref_state, &[1, 0]).unwrap();
+    let expected = fixed.step(&mut ref_state, 1).unwrap();
+    assert_eq!(one_shot, expected);
+}
+
+#[test]
+fn one_shot_predict_tokens_and_features_match_feed_then_step() {
+    for backend in [TF, TORCH] {
+        let bundle = ModelBundle::from_slice(backend).unwrap();
+        let Some(BundleModel::Sequence(features)) = bundle.get("features") else {
+            panic!("expected features")
+        };
+        let Some(BundleModel::Sequence(tokens)) = bundle.get("tokens") else {
+            panic!("expected tokens")
+        };
+
+        let frames = [0.1f32, -0.2, 0.3, 0.4, 0.5, -0.6, -0.1, 0.2, 0.8];
+        let mut s_one = features.new_state();
+        features
+            .step_features(&mut s_one, &[9.0, 9.0, 9.0])
+            .unwrap();
+        let got_feat = features
+            .predict_features(&mut s_one, &frames)
+            .unwrap()
+            .to_vec();
+        let mut s_ref = features.new_state();
+        features.feed_features(&mut s_ref, &frames[..6]).unwrap();
+        let exp_feat = features.step_features(&mut s_ref, &frames[6..]).unwrap();
+        assert_eq!(got_feat, exp_feat);
+        assert_eq!(s_one.position(), 3);
+        assert!(matches!(
+            features.predict_features(&mut s_one, &[]),
+            Err(E::SequenceInputSize {
+                expected: 3,
+                provided: 0
+            })
+        ));
+        assert_eq!(s_one.position(), 3);
+
+        let toks = [1u32, 2, 0, 1, 2];
+        let mut t_one = tokens.new_state();
+        tokens.step(&mut t_one, 0).unwrap();
+        let got_tok = tokens.predict_tokens(&mut t_one, &toks).unwrap().to_vec();
+        let mut t_ref = tokens.new_state();
+        tokens.feed(&mut t_ref, &toks[..4]).unwrap();
+        let exp_tok = tokens.step(&mut t_ref, toks[4]).unwrap();
+        assert_eq!(got_tok, exp_tok);
+        assert_eq!(t_one.position(), 5);
     }
 }
 

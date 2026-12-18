@@ -202,3 +202,150 @@ fn jagged_weights_rejected_by_from_info() {
         })
     ));
 }
+
+#[test]
+fn from_topology_and_theta_round_trips_template_and_weightless_specs() {
+    let cases: [(&str, Build, Shapes, &[f32]); 4] = [
+        ("mlp", mlp, MLP_SHAPES, &[1.0, -2.0, 3.0]),
+        ("shared_slot", shared_slot, &[[2, 2]], &[0.7, -0.4]),
+        ("attention", attention, &[[2, 2]], &[1.0, 2.0, 0.5, -0.5]),
+        ("tied_table", tied_table, &[[3, 2]], &[1.0]),
+    ];
+    for (name, builder, shapes, input) in cases {
+        let layout = ParamLayout::from_shapes(shapes);
+        let theta = theta_for(layout.total);
+        let info = builder(layout.scatter_to_jagged(&theta).unwrap());
+        let flat = ParamLayout::flatten_from_info(&info);
+        assert_eq!(flat, theta, "{name}");
+
+        let expected = InstructionModel::new(info.clone()).unwrap();
+        let expected_out = expected.predict(input).unwrap();
+
+        // Template weights present (zeros) + flat theta.
+        let zero_info = builder(layout.scatter_to_jagged(&vec![0.0; layout.total]).unwrap());
+        let from_template = InstructionModel::from_topology_and_theta(zero_info, &flat).unwrap();
+        assert_eq!(
+            from_template.predict(input).unwrap(),
+            expected_out,
+            "{name} template"
+        );
+
+        // Weightless topology (empty weights/bias) + flat theta (works even for tied EMBEDDING+DOT).
+        let mut weightless = info;
+        weightless.weights.clear();
+        weightless.bias.clear();
+        let from_weightless = InstructionModel::from_topology_and_theta(weightless, &flat).unwrap();
+        let mut scratch = vec![f32::NAN; from_weightless.required_memory()];
+        assert_eq!(
+            from_weightless.predict_into(input, &mut scratch).unwrap(),
+            expected_out.as_slice(),
+            "{name} weightless"
+        );
+        let mut read_back = vec![0.0; from_weightless.theta_len()];
+        from_weightless.read_theta(&mut read_back).unwrap();
+        assert_eq!(read_back, flat, "{name} read_theta");
+    }
+
+    // Error paths: wrong theta length, untied EMBEDDING without template weights, slot gap.
+    let mut weightless_mlp = mlp(JaggedParams {
+        weights: vec![],
+        bias: vec![],
+    });
+    weightless_mlp.weights.clear();
+    weightless_mlp.bias.clear();
+    assert!(matches!(
+        InstructionModel::from_topology_and_theta(weightless_mlp, &[0.0; 5]),
+        Err(InstructionModelError::ThetaLengthMismatch {
+            expected: 26,
+            got: 5
+        })
+    ));
+
+    let untied_emb = common::info(json!({
+        "buffer_sizes": [1, 2],
+        "instructions": [{"type": "EMBEDDING", "input": 0, "output": 1, "weights": 0}],
+        "weights": [], "bias": []
+    }));
+    assert!(matches!(
+        InstructionModel::from_topology_and_theta(untied_emb, &[]),
+        Err(InstructionModelError::ThetaUnsupported { .. })
+    ));
+
+    let slot_gap = common::info(json!({
+        "buffer_sizes": [2, 2],
+        "instructions": [
+            {"type": "COPY", "input": 0, "output": 1, "internal_index": 0},
+            {"type": "DOT", "input": 0, "output": 1, "weights": 1}
+        ],
+        "weights": [], "bias": []
+    }));
+    assert!(matches!(
+        InstructionModel::from_topology_and_theta(slot_gap, &[0.0; 6]),
+        Err(InstructionModelError::UnusedWeights { index: 0 })
+    ));
+
+    let bad_shared = common::info(json!({
+        "buffer_sizes": [2, 3, 2],
+        "instructions": [
+            {"type": "DOT", "input": 0, "output": 1, "weights": 0},
+            {"type": "DOT", "input": 1, "output": 2, "weights": 0}
+        ],
+        "weights": [], "bias": []
+    }));
+    assert!(matches!(
+        InstructionModel::from_topology_and_theta(bad_shared, &[0.0; 9]),
+        Err(InstructionModelError::WeightsRowSizeMismatch { .. })
+    ));
+
+    struct NoClone;
+    impl instmodel_inference::instructions::Instruction for NoClone {
+        fn output_ptr(&self) -> usize {
+            0
+        }
+        fn data_size(&self) -> usize {
+            1
+        }
+        fn apply(&self, _buf: &mut [f32]) -> Result<(), InstructionModelError> {
+            Ok(())
+        }
+    }
+    let custom = InstructionModel::new_for_test(vec![1], vec![Box::new(NoClone)], 1).unwrap();
+    assert!(matches!(
+        custom.try_clone(),
+        Err(InstructionModelError::CloneUnsupported {
+            instruction_index: 0
+        })
+    ));
+}
+
+#[test]
+fn predict_into_clears_unwritten_regions_and_validates_lengths() {
+    let model = InstructionModel::new(common::info(json!({
+        "feature_size": 2,
+        "buffer_sizes": [2, 4],
+        "instructions": [{"type": "COPY", "input": 0, "output": 1, "internal_index": 1}],
+        "weights": [], "bias": []
+    })))
+    .unwrap();
+
+    let mut scratch = vec![99.0; model.required_memory()];
+    assert_eq!(
+        model.predict_into(&[3.0, 4.0], &mut scratch).unwrap(),
+        &[0.0, 3.0, 4.0, 0.0]
+    );
+
+    let mut short = vec![7.0; model.required_memory() - 1];
+    assert!(matches!(
+        model.predict_into(&[3.0, 4.0], &mut short),
+        Err(InstructionModelError::ComputationBufferTooSmall { .. })
+    ));
+    assert_eq!(short, vec![7.0; model.required_memory() - 1]);
+
+    assert!(matches!(
+        model.predict_into(&[3.0], &mut scratch),
+        Err(InstructionModelError::ValidationInputSizeMismatch {
+            provided: 1,
+            expected: 2
+        })
+    ));
+}

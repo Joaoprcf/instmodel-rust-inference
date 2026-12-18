@@ -1,23 +1,12 @@
 //! In-place flat-parameter mutation for [`InstructionModel`].
 //!
-//! A model built by [`InstructionModel::new`] carries a [`ThetaBinding`]: the
-//! [`ParamLayout`] of its definition plus, per weight slot, the indices of the
-//! instructions that own a private copy of that slot (shared slots are
-//! duplicated into every referencing instruction at build time, so all owners
-//! must be patched). [`InstructionModel::apply_theta`] is then a handful of
-//! `copy_from_slice`s — no allocation, no revalidation, no rebuild.
+//! Models built by [`InstructionModel::new`] or [`InstructionModel::from_topology_and_theta`]
+//! store all dense parameters in one contiguous canonical θ arena, so [`InstructionModel::apply_theta`]
+//! and [`InstructionModel::read_theta`] are a single memcpy even across tied weight slots.
 
 use crate::errors::InstructionModelError;
 use crate::instruction_model::InstructionModel;
 use crate::params::layout::ParamLayout;
-
-/// Precomputed link between a model's flat θ and its instructions.
-#[derive(Debug, Clone)]
-pub(crate) struct ThetaBinding {
-    pub(crate) layout: ParamLayout,
-    /// Instruction indices owning each weight slot, in slot order.
-    pub(crate) slot_owners: Vec<Vec<usize>>,
-}
 
 fn theta_unsupported() -> InstructionModelError {
     InstructionModelError::ThetaUnsupported {
@@ -26,65 +15,41 @@ fn theta_unsupported() -> InstructionModelError {
 }
 
 impl InstructionModel {
-    /// Flat parameter count of this model, or 0 when the model carries no
-    /// parameter binding (models built via [`InstructionModel::new_for_test`]).
+    /// Flat parameter count of this model, or 0 when built without a parameter layout.
     pub fn theta_len(&self) -> usize {
-        self.theta_binding
-            .as_ref()
-            .map_or(0, |binding| binding.layout.total)
+        self.param_layout.as_ref().map_or(0, |layout| layout.total)
     }
 
     /// The model's flat parameter layout, when it carries one.
     pub fn param_layout(&self) -> Option<&ParamLayout> {
-        self.theta_binding.as_ref().map(|binding| &binding.layout)
+        self.param_layout.as_ref()
     }
 
     /// Overwrites every dense parameter (weights + bias) in place from a flat θ
     /// in canonical order — see [`ParamLayout`] for the order contract.
-    ///
-    /// This mutates the existing instructions without rebuilding or revalidating
-    /// the model, so it runs at memcpy speed regardless of model depth.
     pub fn apply_theta(&mut self, theta: &[f32]) -> Result<(), InstructionModelError> {
-        let binding = self.theta_binding.as_ref().ok_or_else(theta_unsupported)?;
-        if theta.len() != binding.layout.total {
+        let layout = self.param_layout.as_ref().ok_or_else(theta_unsupported)?;
+        if theta.len() != layout.total {
             return Err(InstructionModelError::ThetaLengthMismatch {
-                expected: binding.layout.total,
+                expected: layout.total,
                 got: theta.len(),
             });
         }
-
-        for (slot, owners) in binding.slot_owners.iter().enumerate() {
-            let weights = &theta[binding.layout.slot_weight_range(slot)];
-            let bias = &theta[binding.layout.slot_bias_range(slot)];
-            for &owner in owners {
-                self.instructions[owner].set_dense_params(weights, bias)?;
-            }
-        }
+        self.theta.copy_from_slice(theta);
         Ok(())
     }
 
     /// Reads the model's current dense parameters into `theta` (canonical order).
     /// `theta.len()` must equal [`InstructionModel::theta_len`].
     pub fn read_theta(&self, theta: &mut [f32]) -> Result<(), InstructionModelError> {
-        let binding = self.theta_binding.as_ref().ok_or_else(theta_unsupported)?;
-        if theta.len() != binding.layout.total {
+        let layout = self.param_layout.as_ref().ok_or_else(theta_unsupported)?;
+        if theta.len() != layout.total {
             return Err(InstructionModelError::ThetaLengthMismatch {
-                expected: binding.layout.total,
+                expected: layout.total,
                 got: theta.len(),
             });
         }
-
-        for (slot, owners) in binding.slot_owners.iter().enumerate() {
-            let weight_range = binding.layout.slot_weight_range(slot);
-            let bias_range = binding.layout.slot_bias_range(slot);
-            // The slot's weight and bias runs are adjacent in θ; split one
-            // mutable slice so both can be filled by a single owner read.
-            let slot_slice = &mut theta[weight_range.start..bias_range.end];
-            let (weights, bias) = slot_slice.split_at_mut(weight_range.len());
-            if let Some(&owner) = owners.first() {
-                self.instructions[owner].read_dense_params(weights, bias)?;
-            }
-        }
+        theta.copy_from_slice(&self.theta);
         Ok(())
     }
 
@@ -95,16 +60,15 @@ impl InstructionModel {
     /// [`crate::instructions::Instruction`] implementations may not support
     /// cloning, in which case the offending instruction index is reported.
     pub fn try_clone(&self) -> Result<Self, InstructionModelError> {
-        let mut instructions = Vec::with_capacity(self.instructions.len());
-        for (instruction_index, instruction) in self.instructions.iter().enumerate() {
-            let cloned = instruction
-                .clone_box()
-                .ok_or(InstructionModelError::CloneUnsupported { instruction_index })?;
-            instructions.push(cloned);
+        let mut ops = Vec::with_capacity(self.ops.len());
+        for (instruction_index, op) in self.ops.iter().enumerate() {
+            ops.push(op.try_clone(instruction_index)?);
         }
 
         Ok(InstructionModel {
-            instructions,
+            ops,
+            theta: self.theta.clone(),
+            param_layout: self.param_layout.clone(),
             feature_size: self.feature_size,
             output_slices: self.output_slices.clone(),
             scratch: self.scratch.clone(),
@@ -113,7 +77,6 @@ impl InstructionModel {
             output_index_start: self.output_index_start,
             output_index_end: self.output_index_end,
             parallel_graph: self.parallel_graph.clone(),
-            theta_binding: self.theta_binding.clone(),
         })
     }
 }

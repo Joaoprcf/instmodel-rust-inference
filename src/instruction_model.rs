@@ -1,27 +1,28 @@
+mod program;
 mod scratch;
+mod topology;
 pub(crate) use scratch::ScratchPlan;
 
 use crate::errors::{InstructionModelError, InstructionModelResult, ParallelPredictResult};
 use crate::high_performance_execution_utils::ParallelExecutionGraph;
-use crate::instruction_model_info::{InstructionInfo, InstructionModelInfo, SequenceInfo};
+use crate::instruction_model_info::InstructionModelInfo;
 use crate::instruction_model_validation as validation;
-use crate::instructions::{Instruction, ModelContext};
+use crate::instructions::Instruction;
 use crate::parallel_predict::{ParallelPredictOutput, PredictConfig, execute_parallel_predict};
-use crate::params::{ParamLayout, ThetaBinding};
+use crate::params::ParamLayout;
+use program::CompiledOp;
 
 thread_local! {
     static PREDICT_SCRATCH_BUFFER: std::cell::RefCell<Vec<f32>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The instructions plus, per weight slot, the indices of the instructions that
-/// own a copy of that slot's parameters.
-type BuiltInstructions = (Vec<Box<dyn Instruction>>, Vec<Vec<usize>>);
-
 /// Inference engine executing a validated instruction sequence over one unified buffer.
 pub struct InstructionModel {
     pub(crate) scratch: ScratchPlan,
-    pub(crate) instructions: Vec<Box<dyn Instruction>>,
+    pub(crate) ops: Vec<CompiledOp>,
+    pub(crate) theta: Vec<f32>,
+    pub(crate) param_layout: Option<ParamLayout>,
     pub(crate) output_slices: crate::OutputSlices,
     pub(crate) feature_size: usize,
     pub(crate) computation_buffer_sizes: Vec<usize>,
@@ -29,7 +30,6 @@ pub struct InstructionModel {
     pub(crate) output_index_start: usize,
     pub(crate) output_index_end: usize,
     pub(crate) parallel_graph: ParallelExecutionGraph,
-    pub(crate) theta_binding: Option<ThetaBinding>,
 }
 
 impl InstructionModel {
@@ -38,53 +38,68 @@ impl InstructionModel {
     /// Models with stateful instructions (SEGMENT_FEATURES, CAUSAL_ATTENTION) fail with
     /// [`InstructionModelError::StatefulInstruction`]; run them with [`crate::SequenceModel`].
     pub fn new(instruction_model_info: InstructionModelInfo) -> InstructionModelResult<Self> {
-        if let Some(version) = instruction_model_info
-            .format_version
-            .filter(|version| !(1..=2).contains(version))
-        {
-            return Err(InstructionModelError::UnsupportedFormatVersion { version });
+        validate_stateless_header(&instruction_model_info)?;
+        let feature_size = validation::validate_inputs(&instruction_model_info)?;
+        let layout = ParamLayout::from_info(&instruction_model_info)?;
+        let theta = ParamLayout::flatten_from_info(&instruction_model_info);
+        Self::assemble(instruction_model_info, feature_size, layout, theta)
+    }
+
+    /// Builds a model from a topology definition and a flat canonical θ vector without jagged
+    /// weight allocations.
+    ///
+    /// `topology` may omit `weights` and `bias` when every weight slot is referenced by `DOT` or
+    /// `ATTENTION`; models with an untied `EMBEDDING` must keep template weights to specify row count.
+    pub fn from_topology_and_theta(
+        topology: InstructionModelInfo,
+        theta: &[f32],
+    ) -> InstructionModelResult<Self> {
+        validate_stateless_header(&topology)?;
+        if topology.computation_buffer_sizes.is_empty() {
+            return Err(InstructionModelError::NoLayersProvided);
         }
-        if let Some((instruction_index, instruction)) = instruction_model_info
-            .instructions
-            .iter()
-            .enumerate()
-            .find(|(_, instruction)| instruction.is_stateful())
-        {
-            return Err(InstructionModelError::StatefulInstruction {
-                instruction_index,
-                instruction_type: instruction.type_name().to_string(),
+        if topology.computation_buffer_sizes[0] == 0 {
+            return Err(InstructionModelError::InvalidLayerSize);
+        }
+        let layout = topology::infer_layout(&topology)?;
+        if theta.len() != layout.total {
+            return Err(InstructionModelError::ThetaLengthMismatch {
+                expected: layout.total,
+                got: theta.len(),
             });
         }
-        let feature_size = validation::validate_inputs(&instruction_model_info)?;
+        let feature_size =
+            validation::validate_topology_inputs(&topology, layout.slot_count(), layout.total)?;
+        Self::assemble(topology, feature_size, layout, theta.to_vec())
+    }
+
+    fn assemble(
+        info: InstructionModelInfo,
+        feature_size: usize,
+        layout: ParamLayout,
+        theta: Vec<f32>,
+    ) -> InstructionModelResult<Self> {
         let mut model = Self::with_layout(
-            instruction_model_info.computation_buffer_sizes.clone(),
+            info.computation_buffer_sizes.clone(),
             Vec::new(),
             feature_size,
         )?;
         validation::validate_required_memory(model.output_index_end)?;
-
-        let (instructions, slot_owners) = build_instructions(
-            &instruction_model_info,
+        model.ops = program::build_compiled(
+            &info,
             &model.computation_buffer_indexes,
             &model.computation_buffer_sizes,
-            None,
+            &layout,
         )?;
-        model.scratch = ScratchPlan::new(
-            &instruction_model_info,
-            &model.computation_buffer_indexes,
-            feature_size,
-        );
-        model.instructions = instructions;
-        model.theta_binding = Some(ThetaBinding {
-            layout: ParamLayout::from_info(&instruction_model_info)?,
-            slot_owners,
-        });
+        model.scratch = ScratchPlan::new(&info, &model.computation_buffer_indexes, feature_size);
+        model.theta = theta;
+        model.param_layout = Some(layout);
         model.parallel_graph = ParallelExecutionGraph::build(
-            &instruction_model_info.instructions,
+            &info.instructions,
             model.computation_buffer_sizes.len(),
         )?;
 
-        if let Some(validation_data) = &instruction_model_info.validation_data {
+        if let Some(validation_data) = &info.validation_data {
             model.validate_model(
                 &validation_data.inputs,
                 &validation_data.expected_outputs,
@@ -92,7 +107,7 @@ impl InstructionModel {
             )?;
         }
 
-        model.output_slices = instruction_model_info.output_slices.unwrap_or_default();
+        model.output_slices = info.output_slices.unwrap_or_default();
         Ok(model)
     }
 
@@ -106,12 +121,13 @@ impl InstructionModel {
             return Err(InstructionModelError::NoLayersProvided);
         }
         validation::validate_feature_size(feature_size, &computation_buffer_sizes)?;
-        Self::with_layout(computation_buffer_sizes, instructions, feature_size)
+        let ops = instructions.into_iter().map(CompiledOp::Custom).collect();
+        Self::with_layout(computation_buffer_sizes, ops, feature_size)
     }
 
     fn with_layout(
         computation_buffer_sizes: Vec<usize>,
-        instructions: Vec<Box<dyn Instruction>>,
+        ops: Vec<CompiledOp>,
         feature_size: usize,
     ) -> InstructionModelResult<Self> {
         let mut computation_buffer_indexes = Vec::new();
@@ -122,7 +138,9 @@ impl InstructionModel {
         let output_size = computation_buffer_sizes[computation_buffer_sizes.len() - 1];
         Ok(InstructionModel {
             scratch: ScratchPlan::default(),
-            instructions,
+            ops,
+            theta: Vec::new(),
+            param_layout: None,
             feature_size,
             output_index_start: output_index_end.saturating_sub(output_size),
             output_index_end,
@@ -134,7 +152,6 @@ impl InstructionModel {
                 is_parallelizable: false,
                 buffer_last_nodes: Vec::new(),
             },
-            theta_binding: None,
             output_slices: crate::OutputSlices::new(),
         })
     }
@@ -185,10 +202,7 @@ impl InstructionModel {
                 });
             }
 
-            temporary_buffer[..input.len()].copy_from_slice(input);
-            self.predict_with_buffer(&mut temporary_buffer)?;
-
-            let actual = &temporary_buffer[self.output_index_start..self.output_index_end];
+            let actual = self.predict_into(input, &mut temporary_buffer)?;
             for (j, &computed) in actual.iter().enumerate() {
                 if !computed.is_finite()
                     || !expected_output[j].is_finite()
@@ -207,7 +221,7 @@ impl InstructionModel {
         Ok(())
     }
 
-    /// Unified buffer length required by [`Self::predict_with_buffer`].
+    /// Unified buffer length required by [`Self::predict_with_buffer`] and [`Self::predict_into`].
     pub fn required_memory(&self) -> usize {
         self.output_index_end
     }
@@ -225,11 +239,34 @@ impl InstructionModel {
         }
 
         self.scratch.initialize(unified_computation_buffer);
-        for instruction in &self.instructions {
-            instruction.apply(unified_computation_buffer)?;
+        for op in &self.ops {
+            op.apply(unified_computation_buffer, &self.theta)?;
         }
 
         Ok(())
+    }
+
+    /// Runs one sample into a caller-owned scratch buffer without allocating and borrows the output.
+    pub fn predict_into<'s>(
+        &self,
+        input: &[f32],
+        scratch: &'s mut [f32],
+    ) -> InstructionModelResult<&'s [f32]> {
+        if input.len() != self.feature_size {
+            return Err(InstructionModelError::ValidationInputSizeMismatch {
+                provided: input.len(),
+                expected: self.feature_size,
+            });
+        }
+        if scratch.len() < self.output_index_end {
+            return Err(InstructionModelError::ComputationBufferTooSmall {
+                buffer_size: scratch.len(),
+                required_size: self.output_index_end,
+            });
+        }
+        scratch[..self.feature_size].copy_from_slice(input);
+        self.predict_with_buffer(scratch)?;
+        Ok(&scratch[self.output_index_start..self.output_index_end])
     }
 
     /// Runs one sample using a thread-local scratch buffer and returns the output.
@@ -246,11 +283,8 @@ impl InstructionModel {
             if scratch_buffer.len() < self.output_index_end {
                 scratch_buffer.resize(self.output_index_end, 0.0f32);
             }
-            scratch_buffer[..self.feature_size].copy_from_slice(input);
-
-            self.predict_with_buffer(scratch_buffer.as_mut_slice())?;
-
-            Ok(scratch_buffer[self.output_index_start..self.output_index_end].to_vec())
+            self.predict_into(input, scratch_buffer.as_mut_slice())
+                .map(<[f32]>::to_vec)
         })
     }
 
@@ -310,88 +344,25 @@ impl InstructionModel {
     }
 }
 
-/// Validates and builds every instruction, and checks that each weight slot, parameter
-/// vector, map and (with `sequence`) key/value slot and scanner is used; slots and
-/// scanners by exactly one instruction.
-pub(crate) fn build_instructions(
-    info: &InstructionModelInfo,
-    computation_buffer_indexes: &[usize],
-    computation_buffer_sizes: &[usize],
-    sequence: Option<&SequenceInfo>,
-) -> InstructionModelResult<BuiltInstructions> {
-    let context = ModelContext {
-        computation_buffer_indexes,
-        computation_buffer_sizes,
-        weights: &info.weights,
-        bias: &info.bias,
-        parameters: info.parameters.as_deref().unwrap_or(&[]),
-        maps: info.maps.as_deref().unwrap_or(&[]),
-        sequence,
-    };
-
-    let mut instructions = Vec::new();
-    let mut slot_owners: Vec<Vec<usize>> = vec![Vec::new(); context.weights.len()];
-    let mut used_parameters = vec![false; context.parameters.len()];
-    let mut used_maps = vec![false; context.maps.len()];
-    let mut kv_slot_users = vec![0usize; sequence.map_or(0, |s| s.kv_slots.len())];
-    let mut scanner_users = vec![0usize; sequence.map_or(0, |s| s.scanners)];
-
-    for (instruction_index, instruction_info) in info.instructions.iter().enumerate() {
-        instructions.push(context.create(instruction_info)?);
-
-        match instruction_info {
-            InstructionInfo::Dot(info) => slot_owners[info.weights].push(instruction_index),
-            InstructionInfo::Attention(info) => slot_owners[info.weights].push(instruction_index),
-            InstructionInfo::Embedding(info) => slot_owners[info.weights].push(instruction_index),
-            InstructionInfo::ElemWiseAdd(info) => used_parameters[info.parameters] = true,
-            InstructionInfo::ElemWiseMul(info) => used_parameters[info.parameters] = true,
-            InstructionInfo::LayerNorm(info) => {
-                used_parameters[info.gain] = true;
-                used_parameters[info.bias] = true;
-            }
-            InstructionInfo::ClipElementwise(info) => {
-                for idx in [info.parameters_min, info.parameters_max]
-                    .into_iter()
-                    .flatten()
-                {
-                    used_parameters[idx] = true;
-                }
-            }
-            InstructionInfo::MapTransform(info) => used_maps[info.map] = true,
-            InstructionInfo::CausalAttention(info) => kv_slot_users[info.slot] += 1,
-            InstructionInfo::SegmentFeatures(info) => scanner_users[info.scanner] += 1,
-            _ => {}
-        }
+fn validate_stateless_header(info: &InstructionModelInfo) -> InstructionModelResult<()> {
+    if let Some(version) = info
+        .format_version
+        .filter(|version| !(1..=2).contains(version))
+    {
+        return Err(InstructionModelError::UnsupportedFormatVersion { version });
     }
-
-    if let Some(index) = slot_owners.iter().position(Vec::is_empty) {
-        return Err(InstructionModelError::UnusedWeights { index });
+    if let Some((instruction_index, instruction)) = info
+        .instructions
+        .iter()
+        .enumerate()
+        .find(|(_, instruction)| instruction.is_stateful())
+    {
+        return Err(InstructionModelError::StatefulInstruction {
+            instruction_index,
+            instruction_type: instruction.type_name().to_string(),
+        });
     }
-    if let Some(index) = used_parameters.iter().position(|used| !used) {
-        return Err(InstructionModelError::UnusedParameters { index });
-    }
-    if let Some(index) = used_maps.iter().position(|used| !used) {
-        return Err(InstructionModelError::UnusedMap { index });
-    }
-    for (state, users) in [
-        ("key/value slot", &kv_slot_users),
-        ("scanner", &scanner_users),
-    ] {
-        if let Some(index) = users.iter().position(|&count| count == 0) {
-            return Err(InstructionModelError::UnusedSequenceState {
-                state: state.to_string(),
-                index,
-            });
-        }
-        if let Some(index) = users.iter().position(|&count| count > 1) {
-            return Err(InstructionModelError::SharedSequenceState {
-                state: state.to_string(),
-                index,
-            });
-        }
-    }
-
-    Ok((instructions, slot_owners))
+    Ok(())
 }
 
 #[cfg(test)]

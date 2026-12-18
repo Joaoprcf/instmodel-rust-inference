@@ -1,7 +1,86 @@
+use crate::errors::{InstructionModelError, InstructionModelResult};
 use crate::instruction_model_info::{InstructionInfo, InstructionModelInfo, SequenceInfo};
+use crate::instructions::{Instruction, ModelContext};
 use crate::utils::dot::Dense;
 
 use super::FeedTail;
+
+pub(super) fn build_instructions(
+    info: &InstructionModelInfo,
+    computation_buffer_indexes: &[usize],
+    computation_buffer_sizes: &[usize],
+    sequence: &SequenceInfo,
+) -> InstructionModelResult<Vec<Box<dyn Instruction>>> {
+    let context = ModelContext {
+        computation_buffer_indexes,
+        computation_buffer_sizes,
+        weights: &info.weights,
+        bias: &info.bias,
+        parameters: info.parameters.as_deref().unwrap_or(&[]),
+        maps: info.maps.as_deref().unwrap_or(&[]),
+        sequence: Some(sequence),
+    };
+
+    let mut instructions = Vec::with_capacity(info.instructions.len());
+    let mut used_weights = vec![false; context.weights.len()];
+    let mut used_parameters = vec![false; context.parameters.len()];
+    let mut used_maps = vec![false; context.maps.len()];
+    let mut kv_slot_users = vec![0usize; sequence.kv_slots.len()];
+    let mut scanner_users = vec![0usize; sequence.scanners];
+
+    for instruction_info in &info.instructions {
+        instructions.push(context.create(instruction_info)?);
+        match instruction_info {
+            InstructionInfo::Dot(i) => used_weights[i.weights] = true,
+            InstructionInfo::Attention(i) => used_weights[i.weights] = true,
+            InstructionInfo::Embedding(i) => used_weights[i.weights] = true,
+            InstructionInfo::ElemWiseAdd(i) => used_parameters[i.parameters] = true,
+            InstructionInfo::ElemWiseMul(i) => used_parameters[i.parameters] = true,
+            InstructionInfo::LayerNorm(i) => {
+                used_parameters[i.gain] = true;
+                used_parameters[i.bias] = true;
+            }
+            InstructionInfo::ClipElementwise(i) => {
+                for idx in [i.parameters_min, i.parameters_max].into_iter().flatten() {
+                    used_parameters[idx] = true;
+                }
+            }
+            InstructionInfo::MapTransform(i) => used_maps[i.map] = true,
+            InstructionInfo::CausalAttention(i) => kv_slot_users[i.slot] += 1,
+            InstructionInfo::SegmentFeatures(i) => scanner_users[i.scanner] += 1,
+            _ => {}
+        }
+    }
+
+    if let Some(index) = used_weights.iter().position(|used| !used) {
+        return Err(InstructionModelError::UnusedWeights { index });
+    }
+    if let Some(index) = used_parameters.iter().position(|used| !used) {
+        return Err(InstructionModelError::UnusedParameters { index });
+    }
+    if let Some(index) = used_maps.iter().position(|used| !used) {
+        return Err(InstructionModelError::UnusedMap { index });
+    }
+    for (state, users) in [
+        ("key/value slot", &kv_slot_users),
+        ("scanner", &scanner_users),
+    ] {
+        if let Some(index) = users.iter().position(|&count| count == 0) {
+            return Err(InstructionModelError::UnusedSequenceState {
+                state: state.to_string(),
+                index,
+            });
+        }
+        if let Some(index) = users.iter().position(|&count| count > 1) {
+            return Err(InstructionModelError::SharedSequenceState {
+                state: state.to_string(),
+                index,
+            });
+        }
+    }
+
+    Ok(instructions)
+}
 
 pub(super) fn windows(info: &InstructionModelInfo, sequence: &SequenceInfo) -> Vec<usize> {
     let mut windows = vec![sequence.max_positions; sequence.kv_slots.len()];
@@ -17,7 +96,7 @@ pub(super) fn windows(info: &InstructionModelInfo, sequence: &SequenceInfo) -> V
 
 // Only dynamic embedding lookups can fail after cache writes in a validated program.
 pub(super) fn needs_rollback(info: &InstructionModelInfo, sequence: &SequenceInfo) -> bool {
-    if !sequence.rolling || (sequence.scanners == 0 && sequence.kv_slots.is_empty()) {
+    if sequence.scanners == 0 && sequence.kv_slots.is_empty() {
         return false;
     }
     let mut bounds = vec![None; info.computation_buffer_sizes.len()];

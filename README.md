@@ -30,6 +30,8 @@ let info: InstructionModelInfo = serde_json::from_str(r#"{
 }"#)?;
 let model = InstructionModel::new(info)?;   // validates every index/size up front
 let y = model.predict(&[1.0, 2.0])?;        // output = last buffer
+// Zero-alloc hot loop: model.predict_into(&[1.0, 2.0], &mut scratch)?
+// Flat binary load: InstructionModel::from_topology_and_theta(topology, &theta)?
 ```
 
 ## Named outputs and bundles
@@ -61,7 +63,8 @@ if let Some(BundleModel::Stateless(graph)) = bundle.get("graph") {
 
 A format-2 `SequenceModel` is immutable. Keep one `SequenceState` per stream.
 `step` returns the current token's output, `run` writes every output into caller
-storage, and `feed` advances the stream without computing unused tail layers.
+storage, `feed` advances the stream without computing unused tail layers, and
+`predict_tokens`/`predict_features` reset, feed the prefix, and return the final output.
 Only token-generation models interpret the readout as next-token logits.
 
 ```rust

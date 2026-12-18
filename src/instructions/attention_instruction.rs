@@ -31,6 +31,28 @@ impl AttentionInstruction {
     }
 }
 
+pub(crate) fn apply_softmax_query(
+    buffer: &mut [f32],
+    query_ptr: usize,
+    output_ptr: usize,
+    data_size: usize,
+) {
+    let out = &mut buffer[output_ptr..output_ptr + data_size];
+    // Subtracting the max keeps exp() from overflowing.
+    let max_val = out.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let mut sum = 0.0f32;
+    for val in out.iter_mut() {
+        *val = (*val - max_val).exp();
+        sum += *val;
+    }
+    for val in out.iter_mut() {
+        *val /= sum;
+    }
+    for i in 0..data_size {
+        buffer[output_ptr + i] *= buffer[query_ptr + i];
+    }
+}
+
 impl Instruction for AttentionInstruction {
     fn output_ptr(&self) -> usize {
         self.output_ptr
@@ -41,20 +63,8 @@ impl Instruction for AttentionInstruction {
     }
 
     fn apply(&self, buffer: &mut [f32]) -> Result<(), InstructionModelError> {
-        let out = self.dense.forward(buffer, self.key_ptr, self.output_ptr);
-        // Subtracting the max keeps exp() from overflowing.
-        let max_val = out.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-        let mut sum = 0.0f32;
-        for val in out.iter_mut() {
-            *val = (*val - max_val).exp();
-            sum += *val;
-        }
-        for val in out.iter_mut() {
-            *val /= sum;
-        }
-        for i in 0..self.data_size {
-            buffer[self.output_ptr + i] *= buffer[self.query_ptr + i];
-        }
+        self.dense.forward(buffer, self.key_ptr, self.output_ptr);
+        apply_softmax_query(buffer, self.query_ptr, self.output_ptr, self.data_size);
         Ok(())
     }
 
