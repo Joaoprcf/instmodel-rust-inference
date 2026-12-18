@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0
+
+- Mixed graph and sequence `ModelBundle` (`instmodel-bundle-v1`) loader and named `output_slices` accessors (`output_slice`) on `InstructionModel` and `SequenceModel`.
+- Continuous-input and arbitrary-readout-width `SequenceModel` (`input_size`, `output_names`, `validation_feature_sequences`), per-layer causal attention `window`, bounded `rolling` KV/scanner ring caches with `IMSQ` v1 backward compatibility, batch `run`/`run_features`, and zero-allocation one-shot `predict_tokens`/`predict_features` with state rollback on failure.
+- Rust `graph::Graph` DSL support for `embedding`, `layer_norm`, vector feature names, and named output heads.
+- Flat static-dispatch `CompiledOp` program and canonical contiguous `theta` arena in `InstructionModel`, zero-allocation `predict_into`, weightless JSON `from_topology_and_theta`, and selective `ScratchPlan` initialization for partial writes.
+- GPU `LAYER_NORM` and `EMBEDDING` opcodes (`GPU_MODEL_VERSION = 3`) in both WGSL interpreter and specialized lane shaders.
+- Validation, SIMD, and scheduling hardening: `MAP_TRANSFORM` ties-to-even rounding and strict key/shape checks, buffer-0 zero-size and `ATTENTION`/`COPY_MASKED`/`REDUCE_SUM` checks, `exp_avx2` `NaN` preservation, AVX-512 small-width `< 16` / 8-wide AVX2 fast paths, runtime GEMV bounds checks, WAR/WAW dependency edges in `ParallelExecutionGraphBuilder`, and `serde_json` 1.0.157 update.
+
 ## 1.3.1
 
 - Updated `env_logger` to use `jiff` for log timestamps, removing the unmaintained `humantime` dependency.
