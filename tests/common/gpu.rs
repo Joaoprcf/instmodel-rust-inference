@@ -1,8 +1,16 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use instmodel_inference::gpu::{GpuModel, get_instmodel_wgsl};
 use pollster::FutureExt;
 use wgpu::util::DeviceExt;
 
 const TEST_SHADER_TEMPLATE: &str = include_str!("../shaders/test_shader.wgsl");
+
+// Concurrent device lifetimes can stall the Vulkan driver on a shared adapter.
+pub fn acquire_adapter() -> MutexGuard<'static, ()> {
+    static ADAPTER: Mutex<()> = Mutex::new(());
+    ADAPTER.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -19,6 +27,7 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 
 /// Runs one prediction through the embeddable WGSL interpreter; `None` when no adapter is available.
 pub fn gpu_predict(gpu_model: &GpuModel, input: &[f32]) -> Option<Vec<f32>> {
+    let _adapter = acquire_adapter();
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions::default())
