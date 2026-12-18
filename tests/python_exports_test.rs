@@ -441,6 +441,62 @@ fn one_shot_predict_tokens_and_features_match_feed_then_step() {
 }
 
 #[test]
+fn predict_features_rolls_back_on_mid_sequence_error() {
+    for rolling in [false, true] {
+        let info: InstructionModelInfo = serde_json::from_value(json!({
+            "feature_size": 2,
+            "format_version": 2,
+            "buffer_sizes": [2, 3, 1, 2],
+            "instructions": [
+                {"type": "DOT", "input": 0, "output": 1, "weights": 0},
+                {"type": "CAUSAL_ATTENTION", "input": 1, "output": 2, "heads": 1, "kv_heads": 1, "slot": 0},
+                {"type": "EMBEDDING", "input": 0, "internal_input_index": 0, "output": 3, "weights": 1}
+            ],
+            "weights": [
+                [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                [[1.0, 2.0], [3.0, 4.0]]
+            ],
+            "bias": [[0.0, 0.0, 0.0], [0.0, 0.0]],
+            "sequence": {
+                "input_size": 2,
+                "max_positions": 4,
+                "rolling": rolling,
+                "kv_slots": [{"heads": 1, "kv_heads": 1, "head_dim": 1}]
+            }
+        }))
+        .unwrap();
+        let model = SequenceModel::new(info).unwrap();
+
+        // Non-empty state: row 0 and row 1 advance the cache, row 2 fails out-of-range embedding.
+        let mut state = model.new_state();
+        model
+            .feed_features(&mut state, &[0.0, 1.0, 1.0, 2.0])
+            .unwrap();
+        let saved = state.to_bytes();
+        let mut clone = model.state_from_bytes(&saved).unwrap();
+        assert!(matches!(
+            model.predict_features(&mut state, &[0.0, 0.5, 1.0, -0.5, 5.0, 0.2]),
+            Err(E::EmbeddingIdOutOfRange { value, rows: 2 }) if value == 5.0
+        ));
+        assert_eq!(state.to_bytes(), saved, "rolling={rolling}");
+        assert_eq!(
+            model.step_features(&mut state, &[1.0, 0.25]).unwrap(),
+            model.step_features(&mut clone, &[1.0, 0.25]).unwrap(),
+            "rolling={rolling}"
+        );
+
+        // Empty state: mid-sequence failure leaves state cleanly reset to position 0.
+        let mut empty = model.new_state();
+        let empty_saved = empty.to_bytes();
+        assert!(matches!(
+            model.predict_features(&mut empty, &[0.0, 0.5, -2.0, 0.5]),
+            Err(E::EmbeddingIdOutOfRange { rows: 2, .. })
+        ));
+        assert_eq!(empty.to_bytes(), empty_saved, "empty rolling={rolling}");
+    }
+}
+
+#[test]
 fn malformed_metadata_and_validation_rows_are_rejected() {
     for window in [0, 5, usize::MAX] {
         let mut info = spec("features");

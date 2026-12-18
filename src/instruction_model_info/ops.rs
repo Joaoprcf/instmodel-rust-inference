@@ -252,7 +252,8 @@ pub struct AttentionInstructionInfo {
 
 /// Writes row `round(input[internal_input_index])` of `weights[weights]` (`[rows][width]`)
 /// to `output`. The slot's bias is not used here; a tied readout DOT on the same slot uses
-/// it. An id that is negative, non-finite or not below `rows` is an execution error.
+/// it. On CPU, a negative, non-finite, or `>= rows` id returns an error; on GPU, ids clamp
+/// (`< 0` or `NaN` to `0`, `>= rows` or `+Inf` to `rows - 1`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddingInstructionInfo {
     pub input: usize,

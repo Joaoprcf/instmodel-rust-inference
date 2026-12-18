@@ -122,7 +122,33 @@ impl<'a> GpuModelBuilder<'a> {
         if self.info.bias.len() != self.info.weights.len() {
             return Err(model_error(InstructionModelError::BiasWeightsMismatch));
         }
-        for (weights_matrix, bias_vec) in self.info.weights.iter().zip(self.info.bias.iter()) {
+        for (slot, (weights_matrix, bias_vec)) in self
+            .info
+            .weights
+            .iter()
+            .zip(self.info.bias.iter())
+            .enumerate()
+        {
+            if bias_vec.len() != weights_matrix.len() {
+                return Err(model_error(
+                    InstructionModelError::BiasWeightsSizeMismatch {
+                        index: slot,
+                        bias_size: bias_vec.len(),
+                        weights_size: weights_matrix.len(),
+                    },
+                ));
+            }
+            let cols = weights_matrix.first().map_or(0, Vec::len);
+            for (row_index, row) in weights_matrix.iter().enumerate() {
+                if row.len() != cols {
+                    return Err(model_error(InstructionModelError::JaggedWeightsMatrix {
+                        slot,
+                        row: row_index,
+                        expected: cols,
+                        got: row.len(),
+                    }));
+                }
+            }
             let offset = self.weights_data.len() as u32;
             self.weights_offsets.push(offset);
 

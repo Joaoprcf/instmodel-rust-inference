@@ -20,14 +20,21 @@ impl AttentionInstruction {
         data_size: usize,
         weights: &[Vec<f32>],
         bias: &[f32],
-    ) -> Self {
-        Self {
+    ) -> Result<Self, InstructionModelError> {
+        let dense = Dense::try_new(weights, bias)?;
+        if dense.rows() != data_size {
+            return Err(InstructionModelError::WeightsRowSizeMismatch {
+                weights_rows: dense.rows(),
+                output_size: data_size,
+            });
+        }
+        Ok(Self {
             query_ptr,
             key_ptr,
             output_ptr,
             data_size,
-            dense: Dense::new(weights, bias),
-        }
+            dense,
+        })
     }
 }
 
@@ -111,6 +118,7 @@ mod tests {
         ] {
             let mut buffer = [query[0], query[1], key[0], key[1], 0.0, 0.0];
             AttentionInstruction::new(0, 2, 4, 2, &identity, &bias)
+                .unwrap()
                 .apply(&mut buffer)
                 .unwrap();
             let p = softmax(&[key[0] + bias[0], key[1] + bias[1]]);
@@ -125,9 +133,38 @@ mod tests {
         let swap = vec![vec![0.0, 1.0], vec![1.0, 0.0]];
         let mut buffer = [1.0, 1.0, 3.0, 1.0];
         AttentionInstruction::new(0, 2, 2, 2, &swap, &[0.0, 0.0])
+            .unwrap()
             .apply(&mut buffer)
             .unwrap();
         let p = softmax(&[1.0, 3.0]);
         assert!((buffer[2] - p[0]).abs() < 1e-6 && (buffer[3] - p[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn new_rejects_short_mismatched_and_jagged_weights() {
+        assert!(matches!(
+            AttentionInstruction::new(0, 2, 4, 2, &[vec![1.0, 2.0]], &[0.0, 0.0]),
+            Err(InstructionModelError::BiasWeightsSizeMismatch {
+                index: 0,
+                bias_size: 2,
+                weights_size: 1
+            })
+        ));
+        assert!(matches!(
+            AttentionInstruction::new(0, 2, 4, 2, &[vec![1.0, 2.0]], &[0.0]),
+            Err(InstructionModelError::WeightsRowSizeMismatch {
+                weights_rows: 1,
+                output_size: 2
+            })
+        ));
+        assert!(matches!(
+            AttentionInstruction::new(0, 2, 4, 2, &[vec![1.0, 2.0], vec![3.0]], &[0.0, 0.0]),
+            Err(InstructionModelError::JaggedWeightsMatrix {
+                slot: 0,
+                row: 1,
+                expected: 2,
+                got: 1
+            })
+        ));
     }
 }

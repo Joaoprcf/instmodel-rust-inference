@@ -45,7 +45,7 @@ pub(crate) fn apply_row(
     let value = buffer[id_ptr];
     // Ties round to even, as NumPy's `rint` does; NaN fails the range test.
     let id = value.round_ties_even();
-    let row = if id >= 0.0 && id < rows as f32 {
+    let row = if id >= 0.0 && (id as f64) < (rows as f64) {
         let start = (id as usize).checked_mul(dim);
         start.and_then(|s| table.get(s..s.checked_add(dim)?))
     } else {

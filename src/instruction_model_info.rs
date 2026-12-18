@@ -94,7 +94,9 @@ pub struct InstructionModelInfo {
     pub computation_buffer_sizes: Vec<usize>,
     pub instructions: Vec<InstructionInfo>,
     /// Matrices shaped `[output_size][input_size]`; `bias[i]` pairs with `weights[i]`.
+    #[serde(default)]
     pub weights: Vec<Vec<Vec<f32>>>,
+    #[serde(default)]
     pub bias: Vec<Vec<f32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Vec<Vec<f32>>>,

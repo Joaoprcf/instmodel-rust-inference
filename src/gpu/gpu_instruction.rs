@@ -298,6 +298,8 @@ impl GpuInstruction {
         }
     }
 
+    /// Table lookup into `weights[rows][dim]`; out-of-range ids clamp (`< 0` or `NaN` to `0`,
+    /// `>= rows` or `+Inf` to `rows - 1`).
     pub fn embedding(
         id_ptr: u32,
         output_ptr: u32,

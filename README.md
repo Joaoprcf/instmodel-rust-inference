@@ -109,7 +109,8 @@ accepts only zero or the current position. Clone a state or save it with
 
 Steps and batches allocate no memory after state construction. On error the
 stream can resume from its original position. Discard any partial batch output.
-The sequence executor runs on CPU; `EMBEDDING` and `LAYER_NORM` also run on GPU.
+The sequence executor runs on CPU; `EMBEDDING` and `LAYER_NORM` also run on GPU
+(GPU `EMBEDDING` clamps out-of-range or non-finite ids into `0..rows` rather than erroring).
 `cargo run --release --bin sequence_benchmark` reports microseconds per token.
 
 For Rust struct literals, use `..Default::default()` for omitted optional fields

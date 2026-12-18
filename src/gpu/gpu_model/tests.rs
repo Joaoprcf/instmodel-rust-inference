@@ -303,6 +303,27 @@ fn rejects_malformed_models() {
             ),
             |e| matches!(e, E::InvalidModelBinary { .. }),
         ),
+        (
+            info(json!({
+                "feature_size": 1, "buffer_sizes": [1, 2, 1],
+                "instructions": [
+                    {"type": "EMBEDDING", "input": 0, "output": 1, "weights": 0},
+                    {"type": "DOT", "input": 1, "output": 2, "weights": 1}
+                ],
+                "weights": [[[1.0, 2.0], [3.0, 4.0]], [[0.5, -0.5]]],
+                "bias": [[], [0.0]]
+            })),
+            |e| matches!(e, E::InvalidModelBinary { message } if message.contains("bias size")),
+        ),
+        (
+            info(json!({
+                "feature_size": 2, "buffer_sizes": [2, 2],
+                "instructions": [{"type": "DOT", "input": 0, "output": 1, "weights": 0}],
+                "weights": [[[1.0, 2.0], [3.0]]],
+                "bias": [[0.0, 0.0]]
+            })),
+            |e| matches!(e, E::InvalidModelBinary { message } if message.contains("jagged")),
+        ),
     ];
     for (model_info, check) in cases {
         let err = GpuModel::from_info(&model_info).unwrap_err();

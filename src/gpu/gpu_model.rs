@@ -32,6 +32,7 @@ pub struct GpuModel {
 
 impl GpuModel {
     /// Validates and serializes `info` (ATTENTION, MAP_TRANSFORM and stateful sequence ops are unsupported).
+    /// GPU `EMBEDDING` clamps out-of-range ids (`< 0` or `NaN` to `0`, `>= rows` or `+Inf` to `rows - 1`) instead of erroring.
     pub fn from_info(info: &InstructionModelInfo) -> GpuModelResult<Self> {
         let mut builder = GpuModelBuilder::new(info)?;
         builder.build()

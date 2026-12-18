@@ -376,11 +376,12 @@ impl Emitter<'_> {
             .ok_or_else(|| inst_err(idx, "EMBEDDING table size overflow"))?;
         self.weight(weights_base, last, idx)?;
         let id_expr = self.cb(inst.input_ptr, 0, idx)?;
-        let max_row = f32_literal((rows - 1) as f32, idx)?;
+        let rows_f32 = f32_literal(rows as f32, idx)?;
+        let max_row = rows - 1;
         self.line("{");
         self.line(&format!("    let emb_raw = round({id_expr});"));
         self.line(&format!(
-            "    let emb_row = u32(select(0.0, min(emb_raw, {max_row}), emb_raw >= 0.0));"
+            "    let emb_row = select(0u, min(u32(min(emb_raw, {rows_f32})), {max_row}u), emb_raw >= 0.0);"
         ));
         self.line(&format!(
             "    let emb_off = model_offset + {weights_base}u + emb_row * {dim}u;"

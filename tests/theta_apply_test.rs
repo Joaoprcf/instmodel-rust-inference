@@ -349,3 +349,85 @@ fn predict_into_clears_unwritten_regions_and_validates_lengths() {
         })
     ));
 }
+
+#[test]
+fn weightless_json_omitting_weights_and_bias_loads_with_theta() {
+    let topology_json = r#"{
+        "feature_size": 3,
+        "buffer_sizes": [3, 4, 2],
+        "instructions": [
+            {"type": "DOT", "input": 0, "output": 1, "weights": 0, "activation": "RELU"},
+            {"type": "DOT", "input": 1, "output": 2, "weights": 1}
+        ]
+    }"#;
+    let info: InstructionModelInfo = serde_json::from_str(topology_json).unwrap();
+    assert!(info.weights.is_empty() && info.bias.is_empty());
+
+    // InstructionModel::new still rejects referenced weights when omitted.
+    assert!(matches!(
+        InstructionModel::new(info.clone()),
+        Err(InstructionModelError::WeightsIndexOutOfBounds { index: 0 })
+    ));
+
+    let layout = ParamLayout::from_shapes(MLP_SHAPES);
+    let theta = theta_for(layout.total);
+    let expected = build(mlp, MLP_SHAPES, &theta);
+    let from_json = InstructionModel::from_topology_and_theta(info, &theta).unwrap();
+    let input = [1.0, -2.0, 3.0];
+    assert_eq!(
+        from_json.predict(&input).unwrap(),
+        expected.predict(&input).unwrap()
+    );
+
+    // Non-leading zero buffer size returns InvalidLayerSize before layout inference.
+    let zero_out: InstructionModelInfo = serde_json::from_str(
+        r#"{
+            "feature_size": 2,
+            "buffer_sizes": [2, 0],
+            "instructions": [{"type": "DOT", "input": 0, "output": 1, "weights": 0}]
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        InstructionModel::from_topology_and_theta(zero_out, &[0.0]),
+        Err(InstructionModelError::InvalidLayerSize)
+    ));
+}
+
+#[test]
+fn from_topology_and_theta_handles_untied_embedding_and_param_map_ops() {
+    let layout = ParamLayout::from_shapes(&[[3, 2], [2, 2]]);
+    let theta = theta_for(layout.total);
+    let make = |params: JaggedParams| {
+        with_params(
+            json!({
+                "feature_size": 2,
+                "buffer_sizes": [2, 2, 2, 2],
+                "parameters": [[0.5, -0.25], [2.0, 1.5], [-1.0, -1.0], [1.5, 1.5]],
+                "maps": [{"1": [0.25, -0.5]}],
+                "instructions": [
+                    {"type": "EMBEDDING", "input": 0, "internal_input_index": 0, "output": 1, "weights": 0},
+                    {"type": "ADD_ELEMENTWISE", "input": 1, "parameters": 0},
+                    {"type": "MUL_ELEMENTWISE", "input": 1, "parameters": 1},
+                    {"type": "CLIP_ELEMENTWISE", "input": 1, "parameters_min": 2, "parameters_max": 3},
+                    {"type": "MAP_TRANSFORM", "input": 0, "output": 2,
+                     "internal_input_index": 1, "internal_output_index": 0, "map": 0,
+                     "size": 2, "default": [0.1, 0.2]},
+                    {"type": "ADD_ELEMENTWISE_BUFFERS", "input": [1, 2], "output": 2},
+                    {"type": "DOT", "input": 2, "output": 3, "weights": 1}
+                ]
+            }),
+            params,
+        )
+    };
+    let reference = InstructionModel::new(make(layout.scatter_to_jagged(&theta).unwrap())).unwrap();
+    let template = make(layout.scatter_to_jagged(&vec![0.0; layout.total]).unwrap());
+    let loaded = InstructionModel::from_topology_and_theta(template, &theta).unwrap();
+
+    for input in [&[0.0, 1.0], &[2.0, 9.0]] {
+        assert_eq!(
+            loaded.predict(input).unwrap(),
+            reference.predict(input).unwrap()
+        );
+    }
+}

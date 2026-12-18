@@ -12,12 +12,12 @@ fn hsum256(v: __m256) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(s, _mm_movehl_ps(shuf, s)))
 }
 
-/// Cody-Waite + degree-6 polynomial `exp(x)` on `x <= 88.37` (rel. error < 2e-7, 0 for `x < -87.33`).
+/// Cody-Waite + degree-6 polynomial `exp(x)` on `x <= 88.0` (rel. error < 2e-7, 0 for `x < -87.33`).
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 unsafe fn exp_avx2(x: __m256) -> __m256 {
     let lo = _mm256_set1_ps(-87.336_54);
-    let xc = _mm256_min_ps(_mm256_max_ps(x, lo), _mm256_set1_ps(88.376_26));
+    let xc = _mm256_min_ps(_mm256_max_ps(x, lo), _mm256_set1_ps(88.0));
     let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
         xc,
         _mm256_set1_ps(std::f32::consts::LOG2_E),

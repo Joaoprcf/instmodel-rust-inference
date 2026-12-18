@@ -93,7 +93,7 @@ pub(crate) fn attend_weights(
     scores: &mut [f32],
 ) -> f32 {
     let dim = query.len();
-    let len = if dim == 0 || row == 0 || offset + dim > row {
+    let len = if dim == 0 || row == 0 || offset.checked_add(dim).is_none_or(|end| end > row) {
         0
     } else {
         scores.len().min(keys.len() / row)
@@ -142,7 +142,7 @@ pub(crate) fn attend_values(
 ) {
     out.fill(0.0);
     let dim = out.len();
-    let len = if dim == 0 || row == 0 || offset + dim > row {
+    let len = if dim == 0 || row == 0 || offset.checked_add(dim).is_none_or(|end| end > row) {
         0
     } else {
         scores.len().min(values.len() / row)
@@ -212,7 +212,13 @@ pub(crate) fn gemv_slice(
     if rows == 0 {
         return;
     }
-    debug_assert!(weights.len() >= rows * cols);
+    assert!(
+        rows.checked_mul(cols).is_some_and(|n| weights.len() >= n),
+        "gemv_slice weights length {} < rows {} * cols {}",
+        weights.len(),
+        rows,
+        cols
+    );
     let (w, b, x, o) = (
         weights.as_ptr(),
         bias.as_ptr(),
@@ -270,6 +276,33 @@ pub(crate) struct Dense {
 }
 
 impl Dense {
+    pub(crate) fn try_new(rows: &[Vec<f32>], bias: &[f32]) -> Result<Self, InstructionModelError> {
+        if bias.len() != rows.len() {
+            return Err(InstructionModelError::BiasWeightsSizeMismatch {
+                index: 0,
+                bias_size: bias.len(),
+                weights_size: rows.len(),
+            });
+        }
+        let cols = rows.first().map_or(0, Vec::len);
+        for (row, values) in rows.iter().enumerate() {
+            if values.len() != cols {
+                return Err(InstructionModelError::JaggedWeightsMatrix {
+                    slot: 0,
+                    row,
+                    expected: cols,
+                    got: values.len(),
+                });
+            }
+        }
+        Ok(Self {
+            weights: rows.concat(),
+            bias: bias.to_vec(),
+            cols,
+            kernel: DotKernel::detect(),
+        })
+    }
+
     pub(crate) fn new(rows: &[Vec<f32>], bias: &[f32]) -> Self {
         Self {
             weights: rows.concat(),

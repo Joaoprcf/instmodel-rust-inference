@@ -1,4 +1,4 @@
-//! CPU/GPU parity for the version-2 opcodes, authored through the graph DSL.
+//! CPU/GPU parity for extended GPU opcodes (v2 and v3), authored through the graph DSL.
 //! GPU halves self-skip when no adapter is available.
 
 mod common;
@@ -182,7 +182,7 @@ fn opcode_parity() {
     }
 }
 
-/// Every version-2 opcode plus DOT/COPY in one model.
+/// Mixed pipeline covering gather, normalize, clip, heads, reduce, concat, add, and dense.
 fn mixed_model_graph() -> (ModelGraph, Vec<f32>) {
     let graph = Graph::new();
     let x = graph.input(4, None);
@@ -257,5 +257,122 @@ fn instmodel_wgsl_includes_new_opcodes() {
         "const CLIP_BOUND_NONE: u32 = 0xffffffffu;",
     ] {
         assert!(wgsl.contains(needle), "generated WGSL missing `{needle}`");
+    }
+}
+
+#[test]
+fn gpu_embedding_clamps_out_of_range_and_non_finite_ids() {
+    use instmodel_inference::errors::InstructionModelError;
+    use serde_json::json;
+
+    let info = common::info(json!({
+        "feature_size": 1,
+        "buffer_sizes": [1, 3],
+        "instructions": [{"type": "EMBEDDING", "input": 0, "output": 1, "weights": 0}],
+        "weights": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]],
+        "bias": [[0.0, 0.0, 0.0]]
+    }));
+    let cpu = InstructionModel::new(info.clone()).unwrap();
+    let gpu = GpuModel::from_info(&info).unwrap();
+
+    let first = [1.0f32, 2.0, 3.0];
+    let last = [7.0f32, 8.0, 9.0];
+    let cases = [
+        ("neg", -1.0f32, first),
+        ("high", 100.0, last),
+        ("nan", f32::NAN, first),
+        ("pos_inf", f32::INFINITY, last),
+        ("neg_inf", f32::NEG_INFINITY, first),
+    ];
+    for (label, id, expected) in cases {
+        assert!(
+            matches!(
+                cpu.predict(&[id]),
+                Err(InstructionModelError::EmbeddingIdOutOfRange { rows: 3, .. })
+            ),
+            "CPU should reject {label}"
+        );
+        if let Some(actual) = gpu_predict(&gpu, &[id]) {
+            assert_close(
+                &actual,
+                &expected,
+                EXACT_TOLERANCE,
+                &format!("interp_{label}"),
+            );
+        }
+        if let Some(actual) = gpu_predict_specialized(&gpu, &[id]) {
+            assert_close(
+                &actual,
+                &expected,
+                EXACT_TOLERANCE,
+                &format!("spec_{label}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_layer_norm_size_one_and_in_place() {
+    use serde_json::json;
+
+    let cases = [
+        (
+            "layer_norm_size_one",
+            common::info(json!({
+                "feature_size": 1,
+                "buffer_sizes": [1, 1],
+                "instructions": [{
+                    "type": "LAYER_NORM",
+                    "input": 0,
+                    "output": 1,
+                    "gain": 0,
+                    "bias": 1,
+                    "epsilon": 1e-5
+                }],
+                "weights": [],
+                "bias": [],
+                "parameters": [[2.5], [-0.75]]
+            })),
+            vec![42.0f32],
+            vec![-0.75f32],
+        ),
+        (
+            "layer_norm_in_place",
+            common::info(json!({
+                "feature_size": 4,
+                "buffer_sizes": [4],
+                "instructions": [{
+                    "type": "LAYER_NORM",
+                    "input": 0,
+                    "output": 0,
+                    "gain": 0,
+                    "bias": 1,
+                    "epsilon": 0.5
+                }],
+                "weights": [],
+                "bias": [],
+                "parameters": [[1.0, 2.0, 1.0, -1.0], [0.0, 0.0, 1.0, 0.5]]
+            })),
+            vec![1.0, 2.0, 3.0, 6.0],
+            vec![-1.0, -1.0, 1.0, -1.0],
+        ),
+    ];
+    for (name, info, input, expected) in cases {
+        let cpu = InstructionModel::new(info.clone()).unwrap();
+        let cpu_out = cpu.predict(&input).unwrap();
+        assert_close(&cpu_out, &expected, EXACT_TOLERANCE, &format!("{name}_cpu"));
+
+        let gpu = GpuModel::from_info(&info).unwrap();
+        if let Some(actual) = gpu_predict(&gpu, &input) {
+            assert_close(
+                &actual,
+                &cpu_out,
+                EXACT_TOLERANCE,
+                &format!("{name}_interp"),
+            );
+        }
+        if let Some(actual) = gpu_predict_specialized(&gpu, &input) {
+            assert_close(&actual, &cpu_out, EXACT_TOLERANCE, &format!("{name}_spec"));
+        }
     }
 }

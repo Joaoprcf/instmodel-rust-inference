@@ -161,3 +161,41 @@ fn dense_fill_panics_when_input_shorter_than_cols() {
     let mut out = [0.0; 2];
     dense.fill(&[1.0, 2.0, 3.0], &mut out);
 }
+
+#[test]
+fn gemv_slice_panics_when_weights_shorter_than_rows_times_cols() {
+    let mut kernels = vec![DotKernel::Scalar];
+    kernels.extend(available_simd_kernels());
+    for kernel in kernels {
+        let result = std::panic::catch_unwind(|| {
+            let mut out = [0.0; 2];
+            gemv_slice(
+                kernel,
+                &[1.0, 2.0, 3.0],
+                &[0.0, 0.0],
+                2,
+                &[1.0, 1.0],
+                &mut out,
+            );
+        });
+        assert!(result.is_err(), "{kernel:?} should reject short weights");
+    }
+}
+
+#[test]
+fn attend_handles_overflowing_offset() {
+    let query = [1.0, 2.0];
+    let kv = [1.0; 8];
+    let mut scores = [7.0; 4];
+    let mut out = [9.0; 2];
+    let mut kernels = vec![DotKernel::Scalar];
+    kernels.extend(available_simd_kernels());
+    for kernel in kernels {
+        assert_eq!(
+            attend_weights(kernel, &query, &kv, 4, usize::MAX, 1.0, &mut scores),
+            0.0
+        );
+        attend_values(kernel, &scores, 1.0, &kv, 4, usize::MAX, &mut out);
+        assert_eq!(out, [0.0, 0.0]);
+    }
+}

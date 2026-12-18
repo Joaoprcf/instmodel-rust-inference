@@ -58,7 +58,7 @@ impl InstructionModel {
         if topology.computation_buffer_sizes.is_empty() {
             return Err(InstructionModelError::NoLayersProvided);
         }
-        if topology.computation_buffer_sizes[0] == 0 {
+        if topology.computation_buffer_sizes.contains(&0) {
             return Err(InstructionModelError::InvalidLayerSize);
         }
         let layout = topology::infer_layout(&topology)?;
